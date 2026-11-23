@@ -1,0 +1,13 @@
+# @package _global_
+# As yolo.yaml, but level 1 is 1/3 scale instead of 1/4 (single level). Runs: 2026-11-18_ff-223_yolo-s_1-3.
+
+defaults:
+  - yolo
+  - _self_
+
+experiment:
+  name: v1/coco_2026_11_18/yolo_third
+
+slicing:
+  level_policy:
+    start_scale: 0.3333333333333333

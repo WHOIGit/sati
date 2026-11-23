@@ -514,6 +514,17 @@ ratio and can never clear a usable threshold — a 24px clip of a 100px object s
 named `within_level_threshold` / `cross_level_threshold` rather than `*_iou` precisely
 because the metric is a choice; `0.8` is tuned for IoS, and an IoU config should set `0.5`.
 
+**Tile-cut boxes (opt-in, 2026-11-19).** Under `nms` a box cut by its slice's interior
+border can outscore the whole box of the same object from an overlapping slice and win,
+leaving a half box and a stray remainder. `recombination.prefer_whole_boxes` makes such a
+cluster take its best whole member's box (else the growth-bounded envelope of the cut
+pieces), keeping the winner's score and class. `recombination.drop_tile_edge_boxes`
+(requires it) then removes final boxes still cut by tiling: a single slice's box ending on
+its interior border, or a stitched envelope with a side no contributing slice saw past.
+Measured on the ichthyolith 2026-11-18 validation frames: mAP50-95 0.478 → 0.492 and
+overlapping pairs 36 → 3 (`REPORTS/DATASET_2026-11-18.md`). Both are off by default and
+hashed only when on.
+
 **Class-agnostic by default — a deliberate mAP trade.** One object must not keep two
 detections that differ only in class. Because both stages are score-ordered greedy, the most
 confident class wins with no extra tie-break logic. `merged_class_ids` on each merge row
@@ -730,7 +741,9 @@ slices reopen this — see v2 doc.)
 
 Metrics are computed on **`final_merge` predictions vs full-frame full-res ground truth** —
 never per-slice. pycocotools-compatible mAP/PR, overall and per-class, is written to
-`metrics/metrics.json` alongside `results/validation_results.parquet`; every score traces
+`metrics/metrics.json` alongside `results/validation_results.parquet` (COCOeval
+`maxDets` = `evaluation.max_detections_per_frame`, default 1000 — the stock 100 caps recall
+on dense full frames); every score traces
 to exact slices/levels via provenance
 columns.
 

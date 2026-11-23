@@ -1,0 +1,62 @@
+# @package _global_
+# Project 11's 2026-10-22 Label Studio export.  This keeps combo1's model,
+# slicing, augmentation, and recombination settings so dataset growth is the
+# only intended training variable.
+
+defaults:
+  - /base: default
+  - /data: coco
+  - /model: yolo26n
+  - /slicing: default
+  - /recombination: default
+  - /prediction: default
+  - /training: default
+  - _self_
+
+experiment:
+  name: v1/keila_2026_10_22/default
+
+data:
+  source:
+    uri: datasets/coco-ichthyoliths-2026-10-22/coco.json
+    image_root: datasets/coco-ichthyoliths-2026-10-22/images
+    split_file: datasets/coco-ichthyoliths-2026-10-22/all_fullframes_split.toml
+
+model:
+  num_classes: 4
+  imgsz: null
+
+slicing:
+  nominal_slice_size: 1024
+  overlap_ratio: 0.10
+  min_area_ratio: 0.20
+  size_gate_px: 16
+  image_format: png
+  max_levels: null
+  level_policy:
+    kind: start_then_geometric
+    start_scale: 0.25
+    subsequent_downsample_factor: 3.0
+    stop_when_long_side_lte_nominal: true
+
+training:
+  epochs: 100
+  patience: 20
+  batch: 20
+  lr: null
+  device: null
+  yolo_augment:
+    flipud: 0.5
+    fliplr: 0.5
+    hsv_h: 0.01
+    hsv_s: 0.2
+    hsv_v: 0.2
+
+recombination:
+  method: nms
+  match_metric: intersection_over_union
+  within_level_threshold: 0.5
+  cross_level_threshold: 0.5
+  max_merge_growth: 8.0
+  confidence_threshold: 0.05
+  class_agnostic: false

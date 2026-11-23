@@ -220,6 +220,23 @@ class RecombinationConfig(StrictModel):
     max_merge_growth: float = Field(default=8.0, ge=1.0)
     confidence_threshold: float = Field(default=0.05, ge=0.0, le=1.0)
     class_agnostic: bool = True
+    # When a cluster's top-scoring box is cut by an interior tile border, take
+    # the geometry of the best member seen whole instead; if every member is
+    # cut, take the growth-bounded cluster envelope. Score and class stay the
+    # winner's. Hashed only when on, so existing identities are unchanged.
+    prefer_whole_boxes: bool = False
+    # After cross-level matching, drop final detections whose box is still cut
+    # by an interior tile border. Requires prefer_whole_boxes: without it a cut
+    # winner may have absorbed the whole box, and dropping it loses the object.
+    drop_tile_edge_boxes: bool = False
+
+    @model_validator(mode="after")
+    def _drop_needs_prefer(self) -> "RecombinationConfig":
+        if self.drop_tile_edge_boxes and not self.prefer_whole_boxes:
+            raise ValueError(
+                "recombination.drop_tile_edge_boxes requires recombination.prefer_whole_boxes"
+            )
+        return self
 
 
 class PredictionConfig(StrictModel):
@@ -241,6 +258,18 @@ class PredictionConfig(StrictModel):
 
     iou: float = Field(default=0.7, ge=0.0, le=1.0)
     agnostic_nms: bool = False
+
+
+class EvaluationConfig(StrictModel):
+    """Scoring knobs for ``sati eval``; they change metrics, never detections.
+
+    ``max_detections_per_frame`` is the COCOeval ``maxDets`` cap behind every
+    reported AP. pycocotools' stock 100 silently caps recall on dense full
+    frames (ichthyolith validation frames reach 420 GT boxes), so SATI
+    defaults to 1000.
+    """
+
+    max_detections_per_frame: int = Field(default=1000, ge=1)
 
 
 class ResultsConfig(StrictModel):
@@ -378,6 +407,7 @@ class RootConfig(StrictModel):
     training: TrainingConfig
     recombination: RecombinationConfig
     prediction: PredictionConfig = Field(default_factory=PredictionConfig)
+    evaluation: EvaluationConfig = Field(default_factory=EvaluationConfig)
     results: ResultsConfig = Field(default_factory=ResultsConfig)
     rendering: RenderingConfig = Field(default_factory=RenderingConfig)
     output_root: SatiPath = Path("./runs")

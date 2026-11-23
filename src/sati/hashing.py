@@ -166,6 +166,7 @@ _ACTIVE_BLOCKS: dict[CommandName, tuple[str, ...]] = {
         "data",
         "slicing",
         "recombination",
+        "evaluation",
         "results",
     ),
     "infer": ("experiment", "task", "runtime", "slicing", "recombination", "results"),
@@ -208,6 +209,11 @@ def config_hash_source(cfg: RootConfig, command: CommandName | None = None) -> d
             _remove_dotted(source, path)
     if "model" in source:
         source["model"]["weights"] = _weights_source(cfg.model)
+    # opt-in recombination flags contribute only when on, so existing identities hold
+    if "recombination" in source:
+        for flag in ("prefer_whole_boxes", "drop_tile_edge_boxes"):
+            if not getattr(cfg.recombination, flag):
+                source["recombination"].pop(flag, None)
     return source
 
 
@@ -339,8 +345,12 @@ def recombination_hash_full_source(
         "max_merge_growth": recombination.max_merge_growth,
         "within_level_threshold": recombination.within_level_threshold,
     }
+    if recombination.prefer_whole_boxes:  # only when on: off leaves identities unchanged
+        params["prefer_whole_boxes"] = True
     if scope == "final_merge":
         params["cross_level_threshold"] = recombination.cross_level_threshold
+        if recombination.drop_tile_edge_boxes:  # final stage only; hashed only when on
+            params["drop_tile_edge_boxes"] = True
     return {
         "version": RECOMBINATION_HASH_VERSION,
         "strategy": strategy_name,

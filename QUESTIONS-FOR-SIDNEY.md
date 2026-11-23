@@ -38,6 +38,22 @@ full timestamps (`YYYY-MM-DD HH:MM TZ`); earlier headings are date-only.
 
 ## 2026-07-02 — sati.tiling
 
+## 2026-11-18 17:20 EST — sati eval caps detections at 100 per frame
+
+27. ~~`sati.evaluation.coco_map_scores` uses pycocotools' default `maxDets=[1,10,100]`~~ —
+    **settled 2026-11-18 (Sidney): fixed.** New `evaluation.max_detections_per_frame`
+    (default 1000) sets the COCOeval cap; summary APs are read from the precision array
+    because `COCOeval.summarize()` is hard-wired to 100. Six of the 43
+    coco-ichthyoliths-2026-11-18 validation frames have 106–420 GT boxes; the ff-223
+    runs were re-evaluated with the fix.
+
+## 2026-11-18 10:34 EST — coco-ichthyoliths-2026-11-18 split
+
+26. ~~Which split draft for `datasets/coco-ichthyoliths-2026-11-18`?~~ — **settled
+    2026-11-18 11:45 EST (Sidney): the balanced `all_fullframes_split.toml`**, used for
+    the ff-223 training runs. (`all_fullframes_split.keep-old.toml` kept the
+    2026-10-22 split; teeth then reached only 13% of validation.)
+
 ## 2026-08-12 21:55 EDT — infer-time-slicing-overrides
 
 24. **Re-sliced eval writes into the same `experiment.name` tree as its baseline.** A

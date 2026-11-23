@@ -171,6 +171,26 @@ def test_gt_recall_matching_is_class_aware():
     assert gt_recall_by_size(gt, right_class)["64-128"]["recall50"] == 1.0
 
 
+def test_coco_map_scores_counts_beyond_100_detections_per_frame():
+    """Dense frames: pycocotools' stock maxDets=100 would cap recall at 100/250."""
+    class_map = {0: "a"}
+    boxes = [[x * 20, 0, x * 20 + 10, 10] for x in range(250)]
+    gt = {"f": [{"class_id": 0, "bbox_xyxy": b} for b in boxes]}
+    dt = {"f": [{"class_id": 0, "bbox_xyxy": b, "score": 0.9} for b in boxes]}
+    full = coco_map_scores(gt, dt, class_map)
+    assert full["max_detections_per_frame"] == 1000
+    assert full["mAP50"] == pytest.approx(1.0) and full["mAP50_95"] == pytest.approx(1.0)
+    assert full["per_class_ap50_95"]["a"] == pytest.approx(1.0)
+    capped = coco_map_scores(gt, dt, class_map, max_detections=100)
+    assert capped["mAP50"] < 0.5
+
+
+def test_eval_config_default_max_detections():
+    from sati.config_schemas import EvaluationConfig
+
+    assert EvaluationConfig().max_detections_per_frame == 1000
+
+
 def test_coco_map_scores_empty_paths():
     class_map = {0: "a"}
     empty = coco_map_scores({"f": []}, {"f": []}, class_map)

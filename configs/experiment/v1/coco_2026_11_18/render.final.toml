@@ -1,0 +1,17 @@
+# coconut-crab style for sati infer overlays of coco-ichthyoliths-2026-11-18
+# models. Colours follow cocostudio/configs/render/render.fullframe_annotated.toml
+# (ichthyolith_imagery fullframe_annotated); line weight and text size are 4x
+# that file's because sati draws the final overlay on the full-res frame, not a
+# 1/4 downscale. Use with rendering.style_config=<this file>.
+bbox_enable = true
+mask_enable = false
+text = "{CATEGORY}:{score:.2f}"
+
+[style]
+tooth = "lime"
+denticle = "cyan"
+other = "magenta"
+fragment = "orange"
+line_weight = 8
+text_size = 64
+text_align = "top-left-outside"

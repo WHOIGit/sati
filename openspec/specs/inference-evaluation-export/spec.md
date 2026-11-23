@@ -97,6 +97,11 @@ statistics, and recall binned by object long side.
 - **WHEN** a final detection records multiple source levels
 - **THEN** it contributes to each corresponding diagnostic count
 
+#### Scenario: Dense frames
+- **WHEN** a frame has more than 100 ground-truth boxes or detections
+- **THEN** COCO metrics count up to `evaluation.max_detections_per_frame`
+  detections per frame (default 1000), and `metrics.json` records that cap
+
 ### Requirement: Exported model identity
 Export SHALL compute `model_hash` from exported bytes, retain
 `checkpoint_hash`, and place the model and portable `inference_config.yaml`

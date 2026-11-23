@@ -65,8 +65,17 @@ def coco_map_scores(
     gt_by_frame: dict[str, list[dict]],
     dt_by_frame: dict[str, list[dict]],
     class_map: dict[int, str],
+    *,
+    max_detections: int = 1000,
 ) -> dict:
-    """pycocotools mAP on in-memory GT/DT. GT/DT boxes arrive as xyxy full-res."""
+    """pycocotools mAP on in-memory GT/DT. GT/DT boxes arrive as xyxy full-res.
+
+    ``max_detections`` is the per-frame ``maxDets`` cap for every AP (stock
+    pycocotools uses 100, which caps recall on dense full frames). The summary
+    APs are read from ``ev.eval["precision"]`` directly, the same reduction as
+    ``COCOeval.summarize()``, because ``summarize()`` hard-wires its AP lines
+    to ``maxDets=100``.
+    """
     from pycocotools.coco import COCO
     from pycocotools.cocoeval import COCOeval
 
@@ -105,6 +114,7 @@ def coco_map_scores(
         "mAP50": 0.0,
         "mAP75": 0.0,
         "per_class_ap50_95": {name: 0.0 for name in class_map.values()},
+        "max_detections_per_frame": max_detections,
     }
     if not gt_anns or not detections:
         return empty
@@ -115,20 +125,27 @@ def coco_map_scores(
         gt.createIndex()
         dt = gt.loadRes(detections)
         ev = COCOeval(gt, dt, iouType="bbox")
+        ev.params.maxDets = [1, 10, max_detections]
         ev.evaluate()
         ev.accumulate()
-        ev.summarize()
 
-    precision = ev.eval["precision"]  # [iou_thrs, recall, class, area, max_dets]
+    # [iou_thrs, recall, class, area, max_dets]; area 0 = all, max_dets -1 = the cap
+    precision = ev.eval["precision"][:, :, :, 0, -1]
+    iou_thrs = list(np.round(ev.params.iouThrs, 2))
+
+    def _mean(p: np.ndarray) -> float:
+        valid = p[p > -1]
+        return float(valid.mean()) if valid.size else -1.0
+
     per_class = {}
     for k, (cid, name) in enumerate(sorted(class_map.items())):
-        p = precision[:, :, k, 0, -1]
-        per_class[name] = float(p[p > -1].mean()) if (p > -1).any() else 0.0
+        per_class[name] = max(_mean(precision[:, :, k]), 0.0)
     return {
-        "mAP50_95": float(ev.stats[0]),
-        "mAP50": float(ev.stats[1]),
-        "mAP75": float(ev.stats[2]),
+        "mAP50_95": _mean(precision),
+        "mAP50": _mean(precision[iou_thrs.index(0.5)]),
+        "mAP75": _mean(precision[iou_thrs.index(0.75)]),
         "per_class_ap50_95": per_class,
+        "max_detections_per_frame": max_detections,
     }
 
 
@@ -278,7 +295,12 @@ def execute_eval(
 
     final_rows = [r for r in rows if r["record_type"] == "final_merge"]
     metrics = {
-        **coco_map_scores(gt_by_frame, dt_by_frame, class_mapping),
+        **coco_map_scores(
+            gt_by_frame,
+            dt_by_frame,
+            class_mapping,
+            max_detections=cfg.evaluation.max_detections_per_frame,
+        ),
         "per_level": per_level_diagnostic(final_rows),
         "gt_recall_by_longside": gt_recall_by_size(gt_by_frame, dt_by_frame),
         "n_frames": len(frames),

@@ -367,6 +367,9 @@ class LevelDetection:
     class_id: int
     source_slice_ids: tuple[int, ...]  # winner's slice + every matched box's slice
     merged_class_ids: tuple[int, ...]  # winner's class first, then any absorbed
+    # the output box ends on an interior border of the slice it came from
+    # (computed always; acted on only under recombination.prefer_whole_boxes)
+    cut: bool = False
 
 
 @dataclass(frozen=True)
@@ -378,6 +381,9 @@ class FinalDetection:
     class_id: int
     source_levels: tuple[int, ...]  # winner's level + every matched detection's level
     merged_class_ids: tuple[int, ...]
+    # the final box is still cut by an interior tile border (see LevelDetection.cut);
+    # recombination.drop_tile_edge_boxes removes such detections
+    cut: bool = False
 
 
 def box_area(b: Box) -> float:
@@ -503,6 +509,89 @@ def merged_box(
     return box, False
 
 
+CUT_TOLERANCE_PX = 2.0  # level px: a box side this close to an interior slice border is cut
+
+
+def slice_cut(box_level: Box, spec: SliceSpec, level: Level, tol: float = CUT_TOLERANCE_PX) -> bool:
+    """Whether a box (level coords) ends on an interior border of its slice window.
+
+    Borders that coincide with the level's own edge are not interior: an object
+    there is cut by the image, not by tiling, and no other slice can see more.
+    """
+    x0, y0 = spec.slice_xy
+    x1, y1 = x0 + spec.slice_wh[0], y0 + spec.slice_wh[1]
+    return (
+        (x0 > 0 and box_level[0] - x0 <= tol)
+        or (y0 > 0 and box_level[1] - y0 <= tol)
+        or (x1 < level.width and x1 - box_level[2] <= tol)
+        or (y1 < level.height and y1 - box_level[3] <= tol)
+    )
+
+
+def box_cut_by_slices(
+    box_level: Box, specs: list[SliceSpec], level: Level, tol: float = CUT_TOLERANCE_PX
+) -> bool:
+    """Whether a merged box (level coords) is still cut by tiling.
+
+    Per side: the side is cut only if it is not on the level border and no
+    contributing slice window extends past it by more than ``tol``. A
+    contributing slice that reaches beyond a side saw the area there, so that
+    side is the object's own edge even when it coincides with another
+    contributor's border (2026-11-19: a 0.96 tooth in U1553 57 N1of2, taller
+    than the 10% overlap, was split across two tiles and its top happened to
+    lie on the lower tile's border).
+    """
+    x1, y1, x2, y2 = box_level
+    beyond_l = any(s.slice_xy[0] < x1 - tol for s in specs)
+    beyond_t = any(s.slice_xy[1] < y1 - tol for s in specs)
+    beyond_r = any(s.slice_xy[0] + s.slice_wh[0] > x2 + tol for s in specs)
+    beyond_b = any(s.slice_xy[1] + s.slice_wh[1] > y2 + tol for s in specs)
+    return (
+        (x1 > tol and not beyond_l)
+        or (y1 > tol and not beyond_t)
+        or (x2 < level.width - tol and not beyond_r)
+        or (y2 < level.height - tol and not beyond_b)
+    )
+
+
+def cluster_box(
+    boxes: list[Box],
+    scores: list[float],
+    cut: list[bool],
+    winner: int,
+    matched: list[int],
+    recombination: "RecombinationConfig",
+) -> tuple[Box, bool, bool | None]:
+    """The cluster's output box, whether the growth bound blocked it, whether it is cut.
+
+    The cut flag is ``None`` for a stitched envelope: whether that is still cut
+    depends on the contributing slice windows, which the caller resolves with
+    ``box_cut_by_slices``.
+
+    Without ``prefer_whole_boxes`` (or when the winner was seen whole) this is
+    ``merged_box``. With it, a winner cut by its tile border hands its geometry
+    to the highest-scoring member seen whole; with no such member the cut
+    pieces are stitched into their envelope, under the same growth bound as
+    ``greedy_nmm``. Motivating case (2026-11-19, ichthyolith U1553): a tooth's
+    lower half, cut by the tile below, outscored the whole tooth from the tile
+    above, so suppression kept the half and left the tip as a separate box.
+    """
+    if not (recombination.prefer_whole_boxes and cut[winner] and matched):
+        box, blocked = merged_box(boxes, winner, matched, recombination)
+        is_cut = cut[winner] if (recombination.method == "nms" or blocked or not matched) else all(
+            cut[k] for k in (winner, *matched)
+        )
+        return box, blocked, is_cut
+    whole = [k for k in matched if not cut[k]]
+    if whole:
+        best = min(whole, key=lambda k: (-scores[k], k))
+        return boxes[best], False, False
+    box = envelope([boxes[k] for k in (winner, *matched)])
+    if box_area(box) > recombination.max_merge_growth * box_area(boxes[winner]):
+        return boxes[winner], True, True
+    return box, False, None
+
+
 def cluster_class_ids(class_ids: list[int], winner: int, matched: list[int]) -> tuple[int, ...]:
     """Distinct classes in the cluster, winner's first, remainder ascending.
 
@@ -535,6 +624,7 @@ def merge_within_level_counted(
     for level in plan.levels:
         lifted: list[SlicePrediction] = []
         boxes: list[Box] = []
+        cut: list[bool] = []
         for pred in predictions:
             if pred.level != level.index:
                 continue
@@ -542,20 +632,25 @@ def merge_within_level_counted(
                 continue
             spec = slices_by_id[pred.slice_id]
             lifted.append(pred)
-            boxes.append(spec.affine_slice_to_level.apply_box(pred.bbox_slice_xyxy))
+            box = spec.affine_slice_to_level.apply_box(pred.bbox_slice_xyxy)
+            boxes.append(box)
+            cut.append(slice_cut(box, spec, level))
         class_ids = [p.class_id for p in lifted]
+        scores = [p.score for p in lifted]
         clusters = match_clusters(
             boxes,
-            [p.score for p in lifted],
+            scores,
             class_ids,
             recombination.within_level_threshold,
             recombination.class_agnostic,
             recombination.match_metric,
         )
         for winner, matched in clusters:
-            box, blocked = merged_box(boxes, winner, matched, recombination)
+            box, blocked, is_cut = cluster_box(boxes, scores, cut, winner, matched, recombination)
             capped += blocked
             contributors = sorted({lifted[k].slice_id for k in (winner, *matched)})
+            if is_cut is None:  # stitched envelope: cut only where no contributor saw past it
+                is_cut = box_cut_by_slices(box, [slices_by_id[i] for i in contributors], level)
             detections.append(
                 LevelDetection(
                     level=level.index,
@@ -564,6 +659,7 @@ def merge_within_level_counted(
                     class_id=lifted[winner].class_id,
                     source_slice_ids=tuple(contributors),
                     merged_class_ids=cluster_class_ids(class_ids, winner, matched),
+                    cut=is_cut,
                 )
             )
     return tuple(detections), capped
@@ -595,9 +691,11 @@ def merge_cross_level_counted(
         )
         boxes.append(lift.apply_box(det.bbox_level_xyxy))
     class_ids = [d.class_id for d in dets]
+    scores = [d.score for d in dets]
+    cut = [d.cut for d in dets]
     clusters = match_clusters(
         boxes,
-        [d.score for d in dets],
+        scores,
         class_ids,
         recombination.cross_level_threshold,
         recombination.class_agnostic,
@@ -606,7 +704,7 @@ def merge_cross_level_counted(
     finals: list[FinalDetection] = []
     capped = 0
     for winner, matched in clusters:
-        box, blocked = merged_box(boxes, winner, matched, recombination)
+        box, blocked, is_cut = cluster_box(boxes, scores, cut, winner, matched, recombination)
         capped += blocked
         # every class already absorbed by any cluster member, not just its winner
         absorbed = {c for k in (winner, *matched) for c in dets[k].merged_class_ids}
@@ -620,6 +718,8 @@ def merge_cross_level_counted(
                     dets[winner].class_id,
                     *sorted(absorbed - {dets[winner].class_id}),
                 ),
+                # a cross-level envelope (None) spans levels; no single tile grid cuts it
+                cut=bool(is_cut),
             )
         )
     return tuple(finals), capped
@@ -633,6 +733,7 @@ class Recombination:
     final_detections: tuple[FinalDetection, ...]
     within_level_capped: int
     cross_level_capped: int
+    edge_dropped: int = 0  # final detections removed by drop_tile_edge_boxes
 
     @property
     def capped(self) -> int:
@@ -663,9 +764,15 @@ def recombine_counted(
     """
     level_detections, within = merge_within_level_counted(predictions, plan, recombination)
     finals, cross = merge_cross_level_counted(level_detections, plan, recombination)
+    dropped = 0
+    if recombination.drop_tile_edge_boxes:
+        kept = tuple(d for d in finals if not d.cut)
+        dropped = len(finals) - len(kept)
+        finals = kept
     return Recombination(
         level_detections=level_detections,
         final_detections=finals,
         within_level_capped=within,
         cross_level_capped=cross,
+        edge_dropped=dropped,
     )

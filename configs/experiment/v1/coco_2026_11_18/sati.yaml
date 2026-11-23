@@ -1,0 +1,67 @@
+# @package _global_
+# coco-ichthyoliths-2026-11-18 (LS projects 11 + 18, 223 fullframes), balanced
+# split. SATI multi-level slicing as acrid-shellfish (keila_2026_10_22/default):
+# start at 1/4 scale, then /3 per level until the frame fits one 1024 slice.
+# Runs: 2026-11-18_ff-223_sati-{m,s} (model=yolo26m|yolo26s); run folders and
+# prepared slices live in SCRATCH/yolo-2026-11-18/ (see that dir's README).
+
+defaults:
+  - /base: default
+  - /data: coco
+  - /model: yolo26m
+  - /slicing: default
+  - /recombination: default
+  - /prediction: default
+  - /training: default
+  - _self_
+
+experiment:
+  name: v1/coco_2026_11_18/sati
+
+data:
+  source:
+    uri: datasets/coco-ichthyoliths-2026-11-18/coco.json
+    image_root: datasets/coco-ichthyoliths-2026-11-18/images
+    split_file: datasets/coco-ichthyoliths-2026-11-18/all_fullframes_split.toml
+
+model:
+  num_classes: 4
+  imgsz: null
+
+prepare_outputs:
+  dir_template: "/home/sidney/Projects/SIBERT/SCRATCH/yolo-2026-11-18/prepared/{data.prepared.prepared_dataset_id}"
+
+slicing:
+  nominal_slice_size: 1024
+  overlap_ratio: 0.10
+  min_area_ratio: 0.20
+  size_gate_px: 16
+  image_format: png
+  max_levels: null
+  level_policy:
+    kind: start_then_geometric
+    start_scale: 0.25
+    subsequent_downsample_factor: 3.0
+    stop_when_long_side_lte_nominal: true
+
+training:
+  epochs: 100
+  patience: 20
+  batch: 8
+  lr: null
+  device: null
+  yolo_augment:
+    flipud: 0.5
+    fliplr: 0.5
+    hsv_h: 0.01
+    hsv_s: 0.2
+    hsv_v: 0.2
+
+recombination:
+  method: nms
+  match_metric: intersection_over_union
+  within_level_threshold: 0.5
+  cross_level_threshold: 0.5
+  max_merge_growth: 8.0
+  confidence_threshold: 0.05
+  class_agnostic: false

@@ -494,3 +494,158 @@ def test_recombination_hash_covers_the_new_params():
         changed = base.model_copy(update=update)
         for scope in ("level_merge", "final_merge"):
             assert recombination_hash(base, scope) != recombination_hash(changed, scope), update
+
+
+# --- prefer_whole_boxes (experimental, 2026-11-19) ---------------------------
+
+RC_WHOLE = RC.model_copy(update={"prefer_whole_boxes": True})
+
+
+def _plan_two_tiles():
+    # same frame-1 geometry as above: level-0 windows 0..1024 (A) and 820..1844 (B)
+    plan = plan_frame((2048, 1024), SlicingConfig(nominal_slice_size=1024, overlap_ratio=0.2))
+    a = next(s for s in plan.slices if s.level == 0 and s.slice_xy[0] == 0)
+    b = next(s for s in plan.slices if s.level == 0 and s.slice_xy[0] == 820)
+    return plan, a, b
+
+
+def test_slice_cut_flags_interior_borders_only():
+    from sati.tiling import slice_cut
+
+    plan, a, b = _plan_two_tiles()
+    lv = plan.level(0)
+    assert slice_cut((1000.0, 100.0, 1024.0, 200.0), a, lv)  # A's right border is interior
+    assert not slice_cut((1000.0, 100.0, 1100.0, 200.0), b, lv)  # inside B
+    assert not slice_cut((0.0, 0.0, 50.0, 1024.0), a, lv)  # frame edges are not cuts
+    assert slice_cut((820.0, 100.0, 900.0, 200.0), b, lv)  # B's left border is interior
+
+
+def test_prefer_whole_boxes_takes_the_whole_geometry_from_a_lower_score():
+    """The U1553 tooth case: the cut half outscores the whole object."""
+    plan, a, b = _plan_two_tiles()
+    clipped = (1000.0, 100.0, 1024.0, 200.0)
+    preds = [
+        SlicePrediction(a.slice_id, 0, clipped, 0.96, 0),
+        SlicePrediction(b.slice_id, 0, (180.0, 100.0, 280.0, 200.0), 0.80, 0),
+    ]
+    (plain,) = [d for d in merge_within_level(preds, plan, RC) if d.level == 0]
+    assert plain.bbox_level_xyxy == pytest.approx(clipped) and plain.cut
+    (det,) = [d for d in merge_within_level(preds, plan, RC_WHOLE) if d.level == 0]
+    assert det.bbox_level_xyxy == pytest.approx((1000.0, 100.0, 1100.0, 200.0))
+    assert det.score == 0.96 and det.class_id == 0 and not det.cut
+
+
+def test_prefer_whole_boxes_stitches_when_no_tile_saw_it_whole():
+    """An object wider than the overlap strip: both tiles cut it, so take the envelope."""
+    plan, a, b = _plan_two_tiles()
+    rc = RC_WHOLE.model_copy(update={"within_level_threshold": 0.5})
+    preds = [
+        SlicePrediction(a.slice_id, 0, (700.0, 100.0, 1024.0, 200.0), 0.9, 0),  # cut at 1024
+        SlicePrediction(b.slice_id, 0, (0.0, 100.0, 380.0, 200.0), 0.8, 0),  # level 820..1200, cut at 820
+    ]
+    (det,) = [d for d in merge_within_level(preds, plan, rc) if d.level == 0]
+    assert det.bbox_level_xyxy == pytest.approx((700.0, 100.0, 1200.0, 200.0))
+    # stitched across both tiles, each of which saw past the side the other cut
+    assert det.score == 0.9 and not det.cut
+
+
+def test_prefer_whole_boxes_is_inert_when_the_winner_is_whole():
+    plan, a, b = _plan_two_tiles()
+    preds = [
+        SlicePrediction(a.slice_id, 0, (1000.0, 100.0, 1024.0, 200.0), 0.70, 0),
+        SlicePrediction(b.slice_id, 0, (170.0, 90.0, 290.0, 210.0), 0.95, 0),  # whole wins
+    ]
+    for rc in (RC, RC_WHOLE):
+        (det,) = [d for d in merge_within_level(preds, plan, rc) if d.level == 0]
+        assert det.bbox_level_xyxy == pytest.approx((990.0, 90.0, 1110.0, 210.0))
+
+
+def test_prefer_whole_boxes_applies_across_levels():
+    """A cut level-0 winner yields to a whole level-1 detection of the same object."""
+    plan = _plan_2048()  # level 0: 4 tiles at 1024; level 1: one whole-level slice
+    tl = next(s for s in plan.slices if s.level == 0 and s.slice_xy == (0, 0))
+    whole = next(s for s in plan.slices if s.level == 1)
+    preds = [
+        SlicePrediction(tl.slice_id, 0, (900.0, 100.0, 1024.0, 300.0), 0.95, 0),  # cut at x=1024
+        SlicePrediction(whole.slice_id, 1, (450.0, 50.0, 560.0, 150.0), 0.80, 0),  # fullres 900..1120
+    ]
+    _, (plain,) = recombine(preds, plan, RC)
+    assert plain.bbox_fullres_xyxy == pytest.approx((900.0, 100.0, 1024.0, 300.0))
+    _, (det,) = recombine(preds, plan, RC_WHOLE)
+    assert det.bbox_fullres_xyxy == pytest.approx((900.0, 100.0, 1120.0, 300.0))
+    assert det.score == 0.95
+
+
+def test_prefer_whole_boxes_hash_only_when_on():
+    base = RecombinationConfig()
+    off = base.model_copy(update={"prefer_whole_boxes": False})
+    on = base.model_copy(update={"prefer_whole_boxes": True})
+    for scope in ("level_merge", "final_merge"):
+        assert recombination_hash(base, scope) == recombination_hash(off, scope)
+        assert recombination_hash(base, scope) != recombination_hash(on, scope)
+
+
+def test_box_cut_by_slices_needs_no_contributor_seeing_past_the_side():
+    """U1553 57 N1of2 case: an object taller than the overlap, its top on the lower tile's border."""
+    from sati.tiling import box_cut_by_slices
+
+    plan = plan_frame((1024, 2048), SlicingConfig(nominal_slice_size=1024, overlap_ratio=0.2))
+    lv = plan.level(0)
+    upper = next(s for s in plan.slices if s.level == 0 and s.slice_xy[1] == 0)
+    lower = next(s for s in plan.slices if s.level == 0 and s.slice_xy[1] == 820)
+    box = (100.0, 820.0, 200.0, 1300.0)  # top lies on the lower tile's top border
+    assert box_cut_by_slices(box, [lower], lv)  # only the lower tile: may be cut
+    assert not box_cut_by_slices(box, [upper, lower], lv)  # upper tile saw above it
+    assert not box_cut_by_slices((100.0, 100.0, 200.0, 300.0), [upper], lv)  # well inside
+    assert not box_cut_by_slices((0.0, 0.0, 50.0, 50.0), [upper], lv)  # frame corner, not a cut
+
+
+# --- drop_tile_edge_boxes ------------------------------------------------------
+
+RC_DROP = RC_WHOLE.model_copy(update={"drop_tile_edge_boxes": True})
+
+
+def test_drop_tile_edge_boxes_removes_only_still_cut_finals():
+    plan, a, b = _plan_two_tiles()
+    preds = [
+        # lone sliver cut by A's right border, nothing whole to defer to
+        SlicePrediction(a.slice_id, 0, (1010.0, 600.0, 1024.0, 700.0), 0.9, 0),
+        # whole object inside A
+        SlicePrediction(a.slice_id, 0, (100.0, 100.0, 200.0, 200.0), 0.9, 0),
+        # cut half (higher score) + whole box from B: prefer_whole keeps it, whole
+        SlicePrediction(a.slice_id, 0, (1000.0, 300.0, 1024.0, 400.0), 0.96, 0),
+        SlicePrediction(b.slice_id, 0, (180.0, 300.0, 280.0, 400.0), 0.80, 0),
+    ]
+    kept = recombine_counted(preds, plan, RC_WHOLE)
+    assert len(kept.final_detections) == 3 and kept.edge_dropped == 0
+    assert sum(d.cut for d in kept.final_detections) == 1
+    dropped = recombine_counted(preds, plan, RC_DROP)
+    assert dropped.edge_dropped == 1
+    boxes = sorted(d.bbox_fullres_xyxy for d in dropped.final_detections)
+    assert boxes == [pytest.approx((100.0, 100.0, 200.0, 200.0)), pytest.approx((1000.0, 300.0, 1100.0, 400.0))]
+
+
+def test_drop_tile_edge_boxes_keeps_a_stitched_object():
+    """Wider than the overlap: both tiles cut it, the stitched box is whole."""
+    plan, a, b = _plan_two_tiles()
+    rc = RC_DROP.model_copy(update={"within_level_threshold": 0.5})
+    preds = [
+        SlicePrediction(a.slice_id, 0, (700.0, 100.0, 1024.0, 200.0), 0.9, 0),
+        SlicePrediction(b.slice_id, 0, (0.0, 100.0, 380.0, 200.0), 0.8, 0),
+    ]
+    result = recombine_counted(preds, plan, rc)
+    assert result.edge_dropped == 0
+    (det,) = result.final_detections
+    assert det.bbox_fullres_xyxy == pytest.approx((700.0, 100.0, 1200.0, 200.0))
+
+
+def test_drop_tile_edge_boxes_requires_prefer_whole_boxes():
+    with pytest.raises(ValueError, match="prefer_whole_boxes"):
+        RecombinationConfig(drop_tile_edge_boxes=True)
+
+
+def test_drop_tile_edge_boxes_hashes_final_scope_only_when_on():
+    base = RC_WHOLE
+    on = RC_DROP
+    assert recombination_hash(base, "level_merge") == recombination_hash(on, "level_merge")
+    assert recombination_hash(base, "final_merge") != recombination_hash(on, "final_merge")

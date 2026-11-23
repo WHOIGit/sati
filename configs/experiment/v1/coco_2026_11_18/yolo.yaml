@@ -1,0 +1,15 @@
+# @package _global_
+# Plain-YOLO baseline for coco-ichthyoliths-2026-11-18: identical to sati.yaml
+# but only the 1/4-scale level is sliced (max_levels: 1), so training and
+# Ultralytics' validation see 1024 px patches of 1/4-size imagery, 10% overlap,
+# min_area_ratio 0.20. Runs: 2026-11-18_ff-223_yolo-{m,s}.
+
+defaults:
+  - sati
+  - _self_
+
+experiment:
+  name: v1/coco_2026_11_18/yolo
+
+slicing:
+  max_levels: 1

@@ -267,6 +267,20 @@ def _observed_class_ids(inference: "FrameInference") -> set[int]:
 # --- COCO interchange -------------------------------------------------------
 
 
+def reading_order_ids(boxes: list[tuple[float, float, float, float]]) -> list[int]:
+    """1-based detection numbers in reading order of the box top-left corner.
+
+    Sorted by rounded ``y1``, then rounded ``x1``, then input position, so the
+    numbers on an overlay are findable by eye and reproducible from the
+    ``final_merge`` rows of the same frame.
+    """
+    order = sorted(range(len(boxes)), key=lambda k: (round(boxes[k][1]), round(boxes[k][0]), k))
+    ids = [0] * len(boxes)
+    for rank, k in enumerate(order, start=1):
+        ids[k] = rank
+    return ids
+
+
 def coco_document(artifact: Artifact) -> dict[str, Any]:
     """The in-memory COCO document for one artifact (D6).
 
@@ -278,6 +292,7 @@ def coco_document(artifact: Artifact) -> dict[str, Any]:
     """
     height, width = artifact.canvas.shape[:2]
     category_ids = {name: index for index, name in enumerate(artifact.categories, start=1)}
+    det_ids = reading_order_ids([box.bbox_xyxy for box in artifact.boxes])
     annotations = []
     for index, box in enumerate(artifact.boxes, start=1):
         x1, y1, x2, y2 = box.bbox_xyxy
@@ -290,6 +305,9 @@ def coco_document(artifact: Artifact) -> dict[str, Any]:
                 "area": (x2 - x1) * (y2 - y1),
                 "iscrowd": 0,
                 "score": box.score,
+                # for label templates such as "{det_id:03}{category_initial}:{score:.2f}"
+                "det_id": det_ids[index - 1],
+                "category_initial": box.category[:1].upper(),
             }
         )
     return {

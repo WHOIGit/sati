@@ -1,0 +1,4 @@
+# Scoring knobs for `sati eval` (metrics only; detections are unaffected).
+# COCOeval maxDets cap behind every AP. pycocotools' stock 100 caps recall on
+# dense full frames, so SATI uses 1000.
+max_detections_per_frame: 1000

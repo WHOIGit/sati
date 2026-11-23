@@ -25,6 +25,9 @@ Owns all `sati.*` modules, including strict schemas/config defaults, side-effect
 - Contract verification hashes a `SlicingConfig`/`ModelConfig` rebuilt from the contract, never the just-assigned `cfg` — self-comparison is a tautology that cannot fail.
 - PyArrow schemas are always explicit and hand-written, built column-by-column; Arrow type inference is forbidden.
 - Ultralytics is used stock (no dataset/trainer subclassing) and imported only behind the `Backend` protocol; core modules must import without the `[ultralytics]` extra installed.
+- `sati eval` COCO metrics use `evaluation.max_detections_per_frame` (default 1000) as the COCOeval `maxDets` cap and compute summary APs from `ev.eval["precision"]`, never `COCOeval.summarize()` (hard-wired to 100). The `evaluation` block is in the eval `config_hash`.
+- Tile-cut boxes (`openspec/specs/slicing-and-recombination`): `tiling.slice_cut` (2 level px) marks slice predictions on an interior slice border; `recombination.prefer_whole_boxes` gives a cut winner the best uncut member's box, else the growth-bounded envelope, whose cut status is `tiling.box_cut_by_slices` (per side: cut unless a contributor extends past it); `recombination.drop_tile_edge_boxes` (requires it) drops still-cut finals in `recombine_counted` (`Recombination.edge_dropped`). Both enter identities only when on.
+- Overlay annotations carry `det_id` (reading-order rank, `render.reading_order_ids`) and `category_initial` for numbered label templates.
 - Coordinates: half-open `xyxy`, top-left origin, everywhere.
 
 ## Work Guidance

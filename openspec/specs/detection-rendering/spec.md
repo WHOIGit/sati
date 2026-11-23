@@ -102,3 +102,15 @@ configuration, overriding only the input document, image root, and output path.
   rejects
 - **THEN** the rendering library's validation error surfaces unchanged rather than
   being re-validated
+
+### Requirement: Numbered labels
+Each overlay annotation SHALL carry `det_id`, the 1-based reading-order rank of
+its box's top-left corner (rounded `y1`, then rounded `x1`) within that
+artifact, and `category_initial`, the upper-cased first letter of its category,
+so a style template such as `{det_id:03}{category_initial}:{score:.2f}` can
+number boxes.
+
+#### Scenario: Numbered final overlay
+- **WHEN** the style template references `det_id` and `category_initial`
+- **THEN** each box is labelled with its reading-order number and class initial,
+  reproducible from the frame's `final_merge` rows

@@ -535,3 +535,28 @@ def test_shipped_style_renders_the_score_label(tmp_path):
         p for p in labeled_files if p.read_bytes() != by_name[p.name].read_bytes()
     ]
     assert len(changed) == len(labeled_files)
+
+
+def test_coco_document_numbers_boxes_in_reading_order(tmp_path):
+    from sati.render import reading_order_ids
+
+    assert reading_order_ids([(50, 10, 60, 20), (5, 10, 9, 20), (0, 0, 4, 4)]) == [3, 2, 1]
+    cfg = _cfg(tmp_path)
+    _, planned = _by_name(cfg)
+    artifact = planned["final"]
+    doc = coco_document(artifact)
+    ids = [a["det_id"] for a in doc["annotations"]]
+    assert sorted(ids) == list(range(1, len(ids) + 1))
+    for ann, box in zip(doc["annotations"], artifact.boxes, strict=True):
+        assert ann["category_initial"] == box.category[:1].upper()
+
+
+def test_numbered_label_template_renders(tmp_path):
+    """`{det_id:03}{category_initial}:{score:.2f}` resolves upstream."""
+    toml = tmp_path / "numbered.toml"
+    toml.write_text('text = "{det_id:03}{category_initial}:{score:.2f}"\nbbox_enable = true\n')
+    plain = _cfg(tmp_path / "plain")
+    labeled = _cfg(tmp_path / "labeled", [f"rendering.style_config={toml}"])
+    plain_files = {p.name: p for p in _write(plain, tmp_path, "plain")[2]}
+    labeled_files = _write(labeled, tmp_path, "labeled")[2]
+    assert any(p.read_bytes() != plain_files[p.name].read_bytes() for p in labeled_files)

@@ -1,0 +1,17 @@
+# coconut-crab style for numbered detection overlays (rendering.style_config of
+# standard.yaml). Matches cocostudio/configs/render/render.fullframe_annotated.toml
+# (colours, line weight, text size, placement). Label = per-image detection
+# number in reading order + class initial + score, e.g. "007T:0.93", from the
+# det_id / category_initial fields sati writes on each annotation.
+bbox_enable = true
+mask_enable = false
+text = "{det_id:03}{category_initial}:{score:.2f}"
+
+[style]
+tooth = "lime"
+denticle = "cyan"
+other = "magenta"
+fragment = "orange"
+line_weight = 2
+text_size = 16
+text_align = "top-left-outside"

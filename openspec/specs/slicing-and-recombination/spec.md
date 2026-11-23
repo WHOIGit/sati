@@ -114,3 +114,46 @@ selectable.
 #### Scenario: Class-aware ablation
 - **WHEN** class-agnostic matching is disabled
 - **THEN** a detection only matches detections of its own class
+
+### Requirement: Whole boxes outrank tile-cut boxes
+When `recombination.prefer_whole_boxes` is enabled, a cluster whose top-scoring
+member ends on an interior border of its own slice SHALL take the box of its
+highest-scoring member that was seen whole, else the cluster envelope under the
+merge-growth bound, keeping the top-scoring member's score and class. Borders
+on the level's own edge SHALL NOT count as cuts. The option SHALL default to off.
+
+#### Scenario: Cut half outscores the whole object
+- **WHEN** a box cut by one slice's border outscores the matching whole box from
+  an overlapping slice
+- **THEN** the merged detection has the whole box and the cut box's score
+
+#### Scenario: No slice saw the object whole
+- **WHEN** an object wider than the overlap is cut by both slices that see it
+- **THEN** the merged detection is the envelope of the cut pieces
+
+#### Scenario: Option off
+- **WHEN** `prefer_whole_boxes` is not enabled
+- **THEN** recombination output and every identity hash are unchanged; the flag
+  enters the recombination and config identities only when on
+
+### Requirement: Optional removal of tile-cut final boxes
+When `recombination.drop_tile_edge_boxes` is enabled, final detections whose box
+is still cut by tiling SHALL be removed after cross-level matching. A box is still
+cut when it is a single slice's box ending on that slice's interior border, or a
+stitched envelope with a side that no contributing slice extends past. Enabling
+it SHALL require `prefer_whole_boxes`, and it SHALL enter the final-merge
+recombination identity only when on.
+
+#### Scenario: Lone sliver at a tile border
+- **WHEN** a final detection is a single slice's box ending on that slice's
+  interior border and no slice saw the object whole
+- **THEN** it is removed
+
+#### Scenario: Object split across tiles
+- **WHEN** a stitched envelope's sides are each seen past by some contributing
+  slice
+- **THEN** it is kept
+
+#### Scenario: Removal without whole-box preference
+- **WHEN** `drop_tile_edge_boxes` is enabled without `prefer_whole_boxes`
+- **THEN** configuration validation fails
