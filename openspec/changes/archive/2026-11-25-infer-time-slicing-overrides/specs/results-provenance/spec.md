@@ -31,15 +31,15 @@ whenever no slice-geometry override is in effect.
 - **THEN** its effective preprocessing identity equals its preprocessing identity
 
 ### Requirement: Current model and compatibility identities
-The system SHALL provide `version`-stamped `dataset_hash`,
-`prepared_dataset_hash`, `target_schema_hash`, `class_mapping_hash`,
-`model_config_hash`, `preprocessing_hash`, `effective_preprocessing_hash`,
-`checkpoint_hash`, optional `model_hash`, and scope-specific
-`recombination_hash`, each source built with the shared canonical mechanics.
-`preprocessing_hash` and `effective_preprocessing_hash` SHALL share one source
-definition and one `version`, differing only in whether that source is built from
-the checkpoint contract's preprocessing or from the resolved runtime
-preprocessing.
+The Honbu `HashRegistry` SHALL declare pure `config_hash`,
+`target_schema_hash`, `model_config_hash`, `preprocessing_hash`,
+`effective_preprocessing_hash`, and fanned `recombination_hash`
+(`level_merge`, `final_merge`), plus Wave 2 input-reading `dataset_hash`,
+`prepared_dataset_hash`, `class_mapping_hash`, `init_checkpoint_hash`,
+`checkpoint_hash`, and optional `model_hash`. `preprocessing_hash` and
+`effective_preprocessing_hash` SHALL share one source definition and one
+`version`, differing only in whether that source is built from the checkpoint
+contract's preprocessing or from the resolved runtime preprocessing.
 
 #### Scenario: Version update
 - **WHEN** a source definition changes
@@ -74,18 +74,27 @@ declared unhashed.
   pyramid used, and it verifies against the recorded effective digest
 
 ### Requirement: Read-only artifact inspection
-`sati inspect` SHALL summarize configs, products, slices, results, checkpoints,
-and exports without a forward pass or write; JSON uses `--format json`. Config
-comparison SHALL group slicing fields by whether they are pinned by a checkpoint
-contract or overridable at infer/eval time, so that a difference in slice geometry
-is not presented as a compatibility break.
+`sati inspect` SHALL summarize configs, config drift, N-way config comparisons,
+products, slices, results (reading Honbu's `manifest.json`), and checkpoints
+or exports (`inspect checkpoint <path_or_run_dir>`, renamed from `inspect
+model`) without a forward pass or write; JSON uses `--format json`. Hash-aware
+config comparison (`--level by_hash`) SHALL attribute slice-geometry differences
+to preprocessing identities without flagging `model_config_hash` as differing,
+while pinned slice-size changes move `model_config_hash` as well.
 
 #### Scenario: Results inspection
 - **WHEN** a canonical results path or run is inspected
-- **THEN** tables, identities, hash verification, metrics, and lifecycle are
-  summarized
+- **THEN** tables, identities, hash verification, metrics, and Honbu
+  `manifest.json` lifecycle state are summarized
 
-#### Scenario: Comparing a re-sliced run against its baseline
-- **WHEN** two resolved configs differ only in level policy
-- **THEN** the difference is reported under the overridable slice-geometry group
-  and no pinned compatibility identity is reported as differing
+#### Scenario: Checkpoint inspection from run directory
+- **WHEN** `sati inspect checkpoint <run_dir> --format json` runs
+- **THEN** it resolves `best_checkpoint` / `checkpoint_metadata.json` (or
+  `inference_config.yaml` for an export) without loading checkpoint tensors
+
+#### Scenario: Comparing a re-sliced config against its baseline
+- **WHEN** two configs differing only in overridable slice geometry (e.g.
+  `slicing.overlap_ratio` or `slicing.level_policy`) are compared at
+  `--level by_hash`
+- **THEN** `effective_preprocessing_hash` reflects the change while
+  `model_config_hash` remains equal

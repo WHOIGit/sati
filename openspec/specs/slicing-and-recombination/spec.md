@@ -10,11 +10,19 @@ target projection, and two-stage detection recombination.
 ### Requirement: Resolution stack policies
 The system SHALL support `auto` and `start_then_geometric` level policies, and
 level index zero SHALL mean full resolution whenever full resolution is
-present.
+present. The level policy SHALL be evaluated per command from that command's
+resolved configuration, and SHALL NOT be fixed by the checkpoint for commands
+that build their pyramid at runtime.
 
 #### Scenario: Stack starts below full resolution
 - **WHEN** `start_then_geometric.start_scale` is less than one
 - **THEN** the first emitted level is numbered one
+
+#### Scenario: Runtime policy differs from the trained policy
+- **WHEN** an infer or eval command resolves a level policy differing from the one
+  recorded in the checkpoint contract
+- **THEN** the pyramid is planned from the resolved policy, and emitted slices
+  retain the emitted size fixed by the contract
 
 ### Requirement: Complete deterministic tiling
 Every planned level SHALL be fully covered by deterministic overlapping
@@ -133,16 +141,19 @@ on the level's own edge SHALL NOT count as cuts. The option SHALL default to off
 
 #### Scenario: Option off
 - **WHEN** `prefer_whole_boxes` is not enabled
-- **THEN** recombination output and every identity hash are unchanged; the flag
-  enters the recombination and config identities only when on
+- **THEN** recombination output is unchanged (no whole-box promotion occurs),
+  while the boolean flag is still hashed unconditionally in
+  `recombination_hash` (`level_merge` and `final_merge`, version 5) and
+  `config_hash`
 
 ### Requirement: Optional removal of tile-cut final boxes
 When `recombination.drop_tile_edge_boxes` is enabled, final detections whose box
 is still cut by tiling SHALL be removed after cross-level matching. A box is still
 cut when it is a single slice's box ending on that slice's interior border, or a
 stitched envelope with a side that no contributing slice extends past. Enabling
-it SHALL require `prefer_whole_boxes`, and it SHALL enter the final-merge
-recombination identity only when on.
+it SHALL require `prefer_whole_boxes`, and the boolean flag SHALL be hashed
+unconditionally in the `final_merge` `recombination_hash` (version 5) and
+`config_hash`.
 
 #### Scenario: Lone sliver at a tile border
 - **WHEN** a final detection is a single slice's box ending on that slice's

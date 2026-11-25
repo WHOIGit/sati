@@ -54,21 +54,57 @@ effect or raising.
 
 ### Requirement: Exported model identity
 Export SHALL compute `model_hash` from exported bytes, retain
-`checkpoint_hash`, and place the model and portable `inference_config.yaml`
-under `export_outputs.models.dir`. Export SHALL source slice geometry from the
+`checkpoint_hash`, and write the model and portable `inference_config.yaml`
+under `models/`. Augmenting `sati export [RUN_DIR]` SHALL write into
+`<run_dir>/exports/<name>/` (default `<format>`), while standalone
+`sati export --checkpoint <ckpt>` SHALL produce into `export_outputs.dir`
+under `output_root`, retiring `export_manifest.json` and path-guessing from
+checkpoint directories. Export SHALL source slice geometry from the
 checkpoint contract regardless of the resolved configuration, so that exported
 preprocessing metadata always describes the trained pyramid. A slice-geometry
 override supplied to `export` SHALL emit a warning naming the ignored fields.
 
 #### Scenario: Two export formats
-- **WHEN** one checkpoint is exported twice
-- **THEN** exports share checkpoint identity and have independent model hashes
+- **WHEN** one run or checkpoint is exported to two formats (e.g. `onnx` and
+  `torchscript`)
+- **THEN** each lands in its own named leaf or standalone directory, shares
+  `checkpoint_hash`, and records an independent `model_hash` in `manifest.json`
 
 #### Scenario: Geometry override is inert but audible
 - **WHEN** `export` resolves a level policy, overlap ratio, or maximum level count
   differing from the checkpoint contract's
 - **THEN** the exported inference config records the contract's geometry and the
   command warns that the override was not applied
+
+### Requirement: Full-frame evaluation
+Evaluation SHALL infer over a prepared split, score full-resolution
+`final_merge` rows, and write `results/validation_results.parquet`,
+`results/_metadata.json`, and `metrics/metrics.json`. Standalone `sati eval`
+SHALL produce into `eval_outputs.dir` with `manifest.json`; augmenting
+`sati eval [RUN_DIR]` SHALL write into `<run_dir>/eval/<name>/` (default
+`eval`) with `--clobber` scoped strictly to that leaf. Evaluation SHALL source
+split membership, ground truth, and class mapping from the prepared product,
+and SHALL build its slice pyramid at runtime from the resolved configuration
+rather than from prepared slice artifacts. A slice-geometry override SHALL
+therefore require no re-preparation of the dataset.
+
+#### Scenario: Evaluation completes
+- **WHEN** evaluation succeeds
+- **THEN** `manifest.json`, config, results, and metrics are discoverable from
+  the eval root or augmented training run
+
+#### Scenario: Augmenting a training run with multiple evaluations
+- **WHEN** `sati eval <run_dir> --name iou50 recombination.match_metric=intersection_over_union`
+  runs
+- **THEN** outputs land in `<run_dir>/eval/iou50/` without touching training
+  artifacts or prior eval leaves
+
+#### Scenario: Re-sliced evaluation without re-preparation
+- **WHEN** eval runs with an overridden level policy against an existing prepared
+  product
+- **THEN** scoring proceeds against the same ground truth, and the prepared dataset
+  identity on the result rows is unchanged while the effective preprocessing
+  identity differs
 
 ## ADDED Requirements
 
@@ -99,24 +135,3 @@ across differently-sized frames.
 #### Scenario: Divergence never refuses
 - **WHEN** a runtime stack diverges from the trained stack by any amount
 - **THEN** the run proceeds and writes results
-
-### Requirement: Full-frame evaluation
-Evaluation SHALL infer over a prepared split, score only full-resolution
-`final_merge` rows, and write `results/validation_results.parquet`,
-`results/_metadata.json`, and `metrics/metrics.json` under `eval_outputs.dir`.
-Evaluation SHALL source split membership, ground truth, and class mapping from the
-prepared product, and SHALL build its slice pyramid at runtime from the resolved
-configuration rather than from prepared slice artifacts. A slice-geometry override
-SHALL therefore require no re-preparation of the dataset.
-
-#### Scenario: Evaluation completes
-- **WHEN** evaluation succeeds
-- **THEN** config, results, metrics, and lifecycle state are discoverable from
-  the eval root
-
-#### Scenario: Re-sliced evaluation without re-preparation
-- **WHEN** eval runs with an overridden level policy against an existing prepared
-  product
-- **THEN** scoring proceeds against the same ground truth, and the prepared dataset
-  identity on the result rows is unchanged while the effective preprocessing
-  identity differs
