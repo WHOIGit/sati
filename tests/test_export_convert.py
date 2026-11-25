@@ -18,16 +18,20 @@ from sati.io import IngestError
 
 
 def _cfg(tmp_path, *, command="export", overrides=()):
-    output_override = (
-        f"export_outputs.dir={tmp_path}/export"
+    output_overrides = (
+        [f"output_root={tmp_path}", "export_outputs.dir=export", "export_outputs.dir_template=null"]
         if command == "export"
-        else f"prepare_outputs.dir={tmp_path}/convert"
+        else [
+            f"output_root={tmp_path}",
+            "prepare_outputs.dir=convert",
+            "prepare_outputs.dir_template=null",
+        ]
     )
     return compose_and_resolve(
         [
             f"data.source.uri={tmp_path}/anns.json",
             "model.num_classes=2",
-            output_override,
+            *output_overrides,
             *overrides,
         ],
         command=command,
@@ -96,7 +100,8 @@ def test_convert_coco_manifests_and_yolo(tmp_path):
         command="convert",
         overrides=[
             f"data.source.uri={to_manifests.prepare_outputs.dir}",
-            f"prepare_outputs.dir={tmp_path}/yolo-convert",
+            "prepare_outputs.dir=yolo-convert",
+            "prepare_outputs.dir_template=null",
         ],
     )
     yolo = execute_convert(to_yolo, to="yolo")

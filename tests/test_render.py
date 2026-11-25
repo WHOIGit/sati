@@ -34,7 +34,9 @@ def _cfg(tmp_path, overrides=(), *, stack_below_fullres=False):
             f"data.source.uri={tmp_path}/unused.json",
             "model.num_classes=2",
             "slicing.nominal_slice_size=64",
-            f"infer_outputs.dir={tmp_path}/run",
+            f"output_root={tmp_path}",
+            "infer_outputs.dir=run",
+            "infer_outputs.dir_template=null",
             *overrides,
         ],
         command="infer",
@@ -509,7 +511,7 @@ def test_packaged_style_example_is_accepted_upstream(tmp_path):
     from coconut_crab.render.config import load_render_toml, parse_style
 
     example = (
-        Path("src/sati/config_defaults/rendering/style-example.toml").resolve()
+        Path("src/sati/config_defaults/rendering/style.toml").resolve()
     )
     values = load_render_toml(example)
     style = parse_style(values["style"])
@@ -523,7 +525,7 @@ def test_packaged_style_example_is_accepted_upstream(tmp_path):
 
 def test_shipped_style_renders_the_score_label(tmp_path):
     """`{score}` resolves against the raw annotation field SATI writes (D6)."""
-    example = Path("src/sati/config_defaults/rendering/style-example.toml").resolve()
+    example = Path("src/sati/config_defaults/rendering/style.toml").resolve()
     plain = _cfg(tmp_path / "plain")
     labeled = _cfg(tmp_path / "labeled", [f"rendering.style_config={example}"])
     plain_files = _write(plain, tmp_path, "plain")[2]

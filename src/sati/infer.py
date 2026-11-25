@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from sati.backends import Backend, UltralyticsBackend
-from sati.config_schemas import RootConfig
+from sati.config_schemas import CommandName, RootConfig
 
 if TYPE_CHECKING:
     from sati.checkpoints import InferenceContract
@@ -102,6 +102,7 @@ class RunHashes:
 def run_hashes_for(
     cfg: RootConfig,
     *,
+    command: CommandName = "infer",
     checkpoint: Path | None = None,
     dataset_hash_value: str | None = None,
     prepared_dataset_hash_value: str | None = None,
@@ -114,7 +115,7 @@ def run_hashes_for(
     # to hand (callers without a checkpoint) the two coincide by definition.
     effective = preprocessing_hash(cfg.slicing)
     return RunHashes(
-        config_hash=config_hash(cfg),
+        config_hash=config_hash(cfg, command),
         model_config_hash=model_config_hash(cfg.model),
         checkpoint_hash=checkpoint_hash(checkpoint) if checkpoint else None,
         dataset_hash=dataset_hash_value,
@@ -427,6 +428,7 @@ def write_results_sidecar(
     class_mapping: dict[int, str] | dict[str, str],
     checkpoint: Path,
     directory: Path,
+    command: CommandName = "infer",
     extra_hashes: dict[str, HashWithSource] | None = None,
     trained_preprocessing: HashWithSource | None = None,
 ) -> Path:
@@ -449,7 +451,8 @@ def write_results_sidecar(
             class_mapping={str(key): value for key, value in class_mapping.items()},
             hashes={
                 "config_hash": HashWithSource(
-                    value=config_hash(cfg), source=config_hash_full_source(cfg)
+                    value=config_hash(cfg, command),
+                    source=config_hash_full_source(cfg, command),
                 ),
                 "model_config_hash": HashWithSource(
                     value=model_config_hash(cfg.model),

@@ -12,6 +12,7 @@ requires-python = ">=3.12"
 # Core deps per DESIGN-DOC-v1 §11; ultralytics is an extra so prepare/inspect and the
 # synth builder work without pulling torch.
 dependencies = [
+    "honbu @ git+https://github.com/WHOIGit/honbu.git",
     "pydantic>=2.7",
     "hydra-core>=1.3",
     "omegaconf>=2.3",

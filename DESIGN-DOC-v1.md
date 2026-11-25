@@ -61,8 +61,8 @@ recombination, and results schemas survive the upgrade unchanged.
   `[x1, y1, x2, y2)`; width `x2 − x1`, height `y2 − y1`.
 - **Authored vs. resolved config:** *authored* is what a human writes (relative paths, `auto`
   sentinels); `<output>/config/resolved.yaml` is the immutable, fully rendered source of truth
-  actually passed to the worker. `composed.yaml` is branchable provenance; `resolved.json`
-  renders the same resolved tree.
+  actually passed to the worker. `composed.yaml` is branchable provenance, `cli.txt` records the
+  invoking command, and `hashes/*.json` records hash sources and digests.
 - **Compatibility hash:** SHA-256 over canonical JSON of a chosen slice of the resolved
   config/dataset, giving every result row content-addressed provenance (§4.7).
 - **Inference config:** the YAML exported alongside a checkpoint describing slice size,
@@ -85,35 +85,35 @@ the schema wins.
   unsupported** — v2 features have no v1 schema fields, so configuring them fails validation
   instead of hitting a stub.
 - **Compose small fragments.** One config group per subdirectory (`data/`, `model/`,
-  `slicing/`, `recombination/`, `training/`), one option per file, plus an `experiment/`
-  entry per runnable job. Experiments are **full config roots** (dojo-style,
-  `# @package _global_` with their own defaults list): `experiment=name` on the CLI makes
-  `experiment/name` the primary config, bypassing `config.yaml`; without a selector the
-  packaged `config.yaml` remains the useful starter root. Named experiments carry
-  mandatory `experiment.name` and are the normal project workflow.
-- **Three exclusive roots.** Use `experiment=name`, an authored root via `--config`, or
-  exact replay via `--resolved-config`; never combine them. Exact replay preserves command,
-  IDs, hashes, and paths and accepts no behavioral overrides.
-- **Authored vs. resolved.** Resolution is command-aware and side-effect-free. After
-  collision checks, a mutating command atomically writes the complete `config/` bundle
-  before work begins.
-- **One entry point.** CLI, tests, and orchestrators all call the same
-  `compose_and_resolve(...)`.
+  `slicing/`, `recombination/`, `training/`, `rendering/`, `prediction/`), one option per file,
+  plus local authored roots under `./configs` (for example `configs/experiment/...`). Authored
+  experiment files are **full config roots** (`# @package _global_` with their own defaults list),
+  selected via positional `[CONFIG]` or `-c`/`--config`; without a selector the packaged
+  `config.yaml` remains a runnable starter root. Run `sati init` to materialize editable local
+  copies (including `rendering/style.toml`) into `./configs`.
+- **Exclusive config roots.** Use positional `[CONFIG]`, `-c`/`--config <path>`, `--resolved
+  <run_dir_or_yaml>`, or `--fork-from <run_dir>` (on `train`); never combine them.
+- **Authored vs. resolved.** Resolution is command-aware and side-effect-free via Honbu. After
+  collision/scope checks, a mutating command atomically writes the Honbu `config/` bundle and
+  `manifest.json` before work begins.
+- **One entry point.** CLI, tests, and orchestrators all go through Honbu's `load_config` /
+  `resolve` (wrapped by `sati.config_loader` and `sati.project`).
 - **Deterministic identity.** The resolved config hashes to a stable `config_hash` (§4.7).
 
 ### 3.2 Modules
 
-- `sati.config_schemas` — Pydantic models: `RootConfig` + sub-models, `Literal[...]` enums,
-  `Field(ge=/le=)` bounds, `model_validator`s for cross-field invariants. Zero Hydra imports.
-- `sati/config_defaults/` — immutable packaged Hydra YAML tree, loaded via
-  `importlib.resources`. Search precedence is repeatable explicit `--config-dir`, automatic
-  project `./configs`, then packaged defaults. Local groups shadow matching packaged groups
-  while omitted groups fall through.
-- `sati.config_loader` — compose → validate → resolve; a package mirroring dojo's
-  structure: `compositor.py` (all Hydra usage), `resolver.py` (command, identities,
-  `SatiPath`, templates, derived values), `conductor.py` (side-effect-free sequencing).
-  Drives Hydra through the **Compose API**
-  (`initialize_config_dir` + `compose`), never `@hydra.main` or multirun.
+- `sati.project` — Honbu `ProjectSpec` (`SATI_PROJECT`), `HASH_REGISTRY`, `COMMAND_REGISTRY` /
+  `AUGMENT_COMMAND_REGISTRY`, and `MATERIALIZATION_SCOPES` (`sati init`).
+- `sati.config_schemas` — Pydantic models (`honbu.StrictModel`, `PortablePath`,
+  `HashedRuntimeConfig`, `OutputBlock`, `OutputLeaf`): `RootConfig` + sub-models, `Literal[...]`
+  enums, `Field(ge=/le=)` bounds, `model_validator`s for cross-field invariants. Zero Hydra imports.
+- `sati/config_defaults/` — immutable packaged Hydra YAML tree (plus `rendering/style.toml`),
+  loaded via `importlib.resources`. Search precedence is repeatable explicit `--config-dir`,
+  automatic project `./configs`, then packaged defaults. Local groups shadow matching packaged
+  groups while omitted groups fall through.
+- `sati.config_loader` — thin Honbu adapter (`conductor.py`) plus `prepare`'s two-step
+  dataset-identity pre-resolve and cache-reuse seam. All Hydra composition (Compose API only,
+  never `@hydra.main` or multirun) and 8-phase resolution are owned by `honbu.flow`.
 
 **Decided (2026-07-02):** packaged defaults are located by resolving
 `importlib.resources.files("sati") / "config_defaults"` to a concrete filesystem path
@@ -328,8 +328,8 @@ hash because it *cannot* change a detection, a metric, or a result row — rende
 downstream observation (§9.1). That includes `rendering.enabled`: an overlay-producing run
 and an overlay-free run must be identity-equal, or restyling an image would invalidate a
 result. So unlike `prediction` below, this omission is not a deferred gap; it is the
-guarantee. A guard test asserts it, and `style_config` would additionally drop out as a
-`SatiPath` even if the block were listed.
+guarantee. A guard test asserts it (`rendering` is marked `DIRECTIVE`), and `style_config`
+would additionally drop out as a `PortablePath` even if the block were listed.
 
 **One behavioral block is deliberately outside this family: `prediction`.** The per-slice
 NMS parameters (§7) contribute to no hash — `prediction` appears in no command's active-block
@@ -343,30 +343,30 @@ guard test asserts the omission so that hashing it later is a deliberate, versio
 decision; the better eventual shape is a scope-aware `prediction_hash` stamped on
 `slice_prediction` rows, not folding it into command-scoped `config_hash`.
 
-**Decided (2026-08-03):** field exclusion is type-driven, never a hand-maintained list.
-Every path-typed schema field is declared as `SatiPath` (an `Annotated[Path, ...]` alias)
-and every generated/derived identity as `HashDerived`; the source builder walks the
-Pydantic model tree and **pops** any `SatiPath` or `HashDerived` field from the source
-before serialization (so a portable-path-only difference never moves a behavioral hash,
-and `config_hash` is independent of generated identities — including dataset identities,
-which is what lets `sati inspect config` resolve without ingesting the dataset). A plain
-`Path`/`str` holding a path in a schema is a bug by definition. Guard tests: (1) hash one
-authored config under two fake roots and assert equality; (2) walk `RootConfig` and assert
-no field annotates bare `pathlib.Path`; (3) assert every generated identity is `HashDerived`.
+**Decided (2026-08-03, updated for Honbu):** field exclusion is type-driven, never a
+hand-maintained list. Every path-typed schema field uses Honbu's `PortablePath` (or
+`PORTABLE_PATH`), generated/derived identities use `RESOLVED_ONLY` / `IDENTITY` / `DERIVED`,
+and non-behavioral directives (`experiment.name`, `training.device`, `rendering`, `prediction`,
+`dir_template`) use `DIRECTIVE`. Honbu's `FieldHash` projects `RootConfig` and **pops** marked
+fields before canonical serialization (so a portable-path-only difference never moves a
+behavioral hash, and `config_hash` is independent of generated identities — including dataset
+identities, which lets `sati inspect config` resolve without ingesting the dataset). A plain
+`Path` holding a path in a schema fails `validate_root_contract(RootConfig)` at import time.
 
-**Initialization exception:** a local initialization checkpoint contributes its byte hash
-to `config_hash`; a stable library asset contributes its literal name. Initialization is
-excluded from `model_config_hash`.
+**Initialization weights:** a local initialization checkpoint (`source="checkpoint"`) omits its
+`PortablePath` `uri` from pure `config_hash` and records its byte digest separately as Wave 2
+`init_checkpoint_hash`; a stable library asset (`source="library"`) contributes its literal
+asset name to `config_hash`. Initialization is excluded from `model_config_hash`.
 
 ### 4.8 Materialized slice store (on-disk layout)
 
-`prepare` writes a reusable product under `prepare_outputs.dir` (default
+`prepare` writes a reusable product under `prepared_cache_root` (default
 `./.cache/prepared_datasets/<prepared_dataset_id>`):
 
 ```
 <prepared_product>/
-  config/               composed.yaml, resolved.yaml, resolved.json, cli.txt, overrides.txt
-  prepare_manifest.json
+  config/               composed.yaml, resolved.yaml, cli.txt, hashes/*.json
+  manifest.json
   manifests/            fullframes.parquet, annotations.parquet,
                         slices.parquet, slice_annotations.parquet, _metadata.json
   yolo/
@@ -419,12 +419,13 @@ and accepts `--format text|json`.
 
 | subcommand | reads | reports |
 |---|---|---|
-| `inspect config [experiment=…\|--config …\|--resolved-config …]` | authored/composed/resolved config | validation, derived values, IDs, hashes, active output, and resolved tree |
-| `inspect config-compare <left> <right>` | two config artifacts | differences grouped by contributing hash source plus `other` |
+| `inspect config [CONFIG\|-c …\|--resolved …]` | authored/composed/resolved config | validation, derived values, IDs, hashes, active output, and resolved tree |
+| `inspect config-compare LEFT RIGHT [MORE…]` | two or more configs/run dirs/`@default`/`@packaged` | N-way differences at `--level literal\|authored\|behavioral\|by_hash` |
+| `inspect config-drift [CONFIG]` | `./configs` vs packaged defaults | file-level drift (including `rendering/style.toml`) and semantic config diff |
 | `inspect dataset <root>` | `fullframes` + `annotations` | frame & annotation counts, per-split counts, class map, per-class instance counts, image-dimension and box-size distributions, count of zero-annotation frames |
 | `inspect slices <root>` | `slices` + `slice_annotations` | per-level slice & object counts, `dropped_by_size_gate` / `dropped_by_min_area_ratio` tallies, stretched-axis frequency, on-disk size of the materialized YOLO tree, and a spot-check that every `slice_uri` resolves |
-| `inspect results <parquet>` | table + `_metadata.json` | `record_type` row breakdown, `run_id`s and hash families present, sidecar validation (schema_version, **each hash re-verified against its paired `*_source`**), and any scored metrics |
-| `inspect model <path>` | checkpoint metadata or exported inference sidecar | portable contract and byte identities without loading tensor/model payloads |
+| `inspect results <path>` | table + `_metadata.json` + `manifest.json` | `record_type` row breakdown, `run_id`s and hash families present, sidecar validation (schema_version, **each hash re-verified against its paired `*_source`**), scored metrics, and Honbu lifecycle state |
+| `inspect checkpoint <path_or_run_dir>` | `.pt` metadata, training run dir, or export dir | portable contract and byte identities without loading tensor/model payloads |
 
 `inspect config`'s hash preview and `inspect results`'s hash re-verification share one code
 path with `sati.hashing`, so "what the hash *would* be" and "what the hash *was*" can never
@@ -617,13 +618,16 @@ the portable inference contract before hashing best/last checkpoints and exposes
 
 ```
 <training_run>/
-  config/                       # resolved.yaml is authoritative
-  run_manifest.json
+  config/                       # composed.yaml, resolved.yaml, cli.txt, hashes/
+  manifest.json                 # Honbu lifecycle manifest (steps, artifacts, hashes, invocations)
   checkpoints/{best,last}.<hash6>.pt
   checkpoints/checkpoint_metadata.json
   metrics/metrics.csv
   figures/ultralytics/          # native filenames, when enabled
   backend/ultralytics/          # non-contract native output
+  eval/<name>/                  # optional augmenting `sati eval <run_dir>` leaves
+  infer/<name>/                 # optional augmenting `sati infer <run_dir>` leaves
+  exports/<name>/               # optional augmenting `sati export <run_dir>` leaves
 ```
 
 Deliberately absent in v1: per-level sampling weights and `negative_sample_ratio`. Coarse
@@ -714,8 +718,9 @@ Two config systems meet here, and the split is deliberate:
 SATI does not re-validate the TOML — coconut-crab's `ConfigError` is the authority,
 so an unknown style key surfaces as its error rather than a SATI one. SATI overrides
 exactly three of its keys programmatically, because they are structural rather than
-stylistic: `coco_file`, `image_root`, and `output`. A packaged example lives at
-`src/sati/config_defaults/rendering/style-example.toml`.
+stylistic: `coco_file`, `image_root`, and `output`. The packaged default style file lives at
+`src/sati/config_defaults/rendering/style.toml` and is materialized verbatim into
+`./configs/rendering/style.toml` by `sati init` (and audited by `sati inspect config-drift`).
 
 The consequence worth knowing: overlay colors live somewhere Hydra never sees and no
 hash covers, and `sati inspect config` shows only the path. That is correct —
@@ -768,21 +773,21 @@ track one-to-one. That is intrinsic to SATI, not a bug.
 
 | module | responsibility |
 |---|---|
-| `sati.config_schemas` | Pydantic contract for all options & I/O typing |
-| `sati.config_loader` | compose→validate→resolve via Hydra Compose API |
-| `sati/config_defaults/` | packaged YAML fragment tree |
+| `sati.project` | Honbu `ProjectSpec`, `HASH_REGISTRY`, command specs, materialization scopes |
+| `sati.config_schemas` | Pydantic contract (`honbu.StrictModel`, `PortablePath`, `OutputBlock`) |
+| `sati.config_loader` | thin Honbu compose/resolve adapter + `prepare` pre-resolve identity seam |
+| `sati/config_defaults/` | packaged YAML fragment tree + `rendering/style.toml` |
 | `sati.io` | image read/decode, COCO/YOLO adapters, path handling |
 | `sati.manifests` | Parquet schemas + column-by-column writers + sidecar |
-| `sati.hashing` | canonical JSON + the hash family (§4.7) |
+| `sati.hashing` | Honbu `HashSpec` declarations + canonical hash family (§4.7) |
 | `sati.dataset_identity` | logical/prepared dataset projections |
-| `sati.lifecycle` | config provenance, collision safety, lifecycle manifests |
 | `sati.checkpoints` | embedded contracts and checkpoint finalization |
 | `sati.tiling` | level stack, per-axis tiling + stretch, affines, annotation projection, recombination |
 | `sati.materialize` | slice/label emission to disk + `data.yaml` generation |
 | `sati.backends` | `Backend` protocol + stock-ultralytics impl |
-| `sati.train` / `sati.infer` / `sati.evaluation` | orchestration per command |
-| `sati.inspect` | read-only artifact summaries (§5.1); reuses `sati.hashing` for hash preview/verify |
-| `sati.cli` | Typer entrypoints |
+| `sati.train` / `sati.infer` / `sati.evaluation` / `sati.export` | orchestration per command |
+| `sati.inspect` | read-only artifact/config/drift/compare summaries (§5.1) |
+| `sati.cli` | Typer entrypoints backed by `honbu.cli`, `honbu.flow`, `honbu.materialize` |
 
 Testing spine (worth naming in the design): `sati.tiling` gets property-based tests —
 random frame sizes/factors/overlaps → slice → project annotation → invert affine → assert
@@ -796,16 +801,16 @@ This module is pure geometry with no I/O, deliberately, so these tests are cheap
 Typer, thin: each command parses args, calls `compose_and_resolve`, hands the typed
 `RootConfig` to a CLI-free work function (`execute_train`, …). No logic in the CLI.
 
-**The dash rule:** `--dashed` args are the limited Typer surface (`--config`,
-`--config-dir`, `--resolved-config`, command I/O, format, resume, clobber); dash-free
-Hydra grammar reaches composition. `--resolved-config` is exact replay and rejects
-behavioral overrides; branch from `config/composed.yaml` with `--config`.
+**The dash rule:** `--dashed` args are the limited Typer surface (`-c`/`--config`,
+`--config-dir`, `--resolved`, `--fork-from`, `--fork-artifact`, command I/O, `--name`,
+`--format`, `--resume`, `--clobber`); dash-free Hydra grammar reaches composition (enforced by
+Honbu's `split_dash_rule`, exiting with code `1` on refusal).
 
-**Console script:** `sati` → `prepare` · `convert` · `train` · `eval` · `infer` · `export`
-· `inspect` (a sub-app: `inspect config|config-compare|dataset|slices|results|model`, §5.1).
+**Console script:** `sati` → `init` · `prepare` · `convert` · `train` · `eval` · `infer` ·
+`export` · `inspect` (a sub-app: `inspect config|config-compare|config-drift|dataset|slices|results|checkpoint`, §5.1).
 
-**Core deps:** `pydantic`, `hydra-core`, `omegaconf`, `typer`, `pyarrow`, `numpy`,
-`shapely`, `opencv-python`, `rich`. **Extras:** `[ultralytics]`, `[dev]`. (No `zarr` in v1.)
+**Core deps:** `honbu`, `pydantic`, `hydra-core`, `omegaconf`, `typer`, `pyarrow`, `numpy`,
+`shapely`, `opencv-python`, `PyYAML`, `coolname`, `rich`. **Extras:** `[ultralytics]`, `[synth]`, `[render]`, `[dev]`. (No `zarr` in v1.)
 
 ---
 

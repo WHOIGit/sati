@@ -63,26 +63,24 @@ revising one strategy does not appear to change another.
 - **THEN** its merge rows name that method at its own unchanged version
 
 ### Requirement: Shared canonical hash mechanics
-Hash sources SHALL be constructed in the resolved config's own key namespace
-(field names, not synthetic wrappers), serialized through the canonical-JSON
-mechanism shared with the sibling project (recursive key sort, `%.12g` floats,
-tokenized non-finite values, compact separators, `sha256:` prefix), and carry a
-`version` field rather than an inline recipe string. Field exclusion SHALL be
-type-driven: portable-path fields SHALL be identified by `SatiPathMarker` and
-generated/derived identities by `HASH_DERIVED`, never by a hand-maintained key
-list.
+Hash sources SHALL be declared in a Honbu `HashRegistry` using Honbu's
+canonical-JSON encoder (`sha256:` prefix) and type-driven field exclusion via
+Honbu markers (`PortablePath`, `DIRECTIVE`, `DERIVED`, `TEMPLATED`) rather
+than custom marker walkers or hand-maintained key lists.
 
 #### Scenario: Equal trees hash identically
 - **WHEN** two source trees are structurally equal
 - **THEN** they serialize to identical canonical bytes and the same digest
 
 #### Scenario: New derived field
-- **WHEN** a field marked `HASH_DERIVED` is added to the schema
-- **THEN** it is excluded from every source without editing the hashing module
+- **WHEN** a field marked `DERIVED` or `DIRECTIVE` is added to the schema
+- **THEN** it is excluded from `config_hash` automatically without editing the
+  hashing module
 
 #### Scenario: Portable path only
-- **WHEN** two configs differ only in `SatiPath`-marked fields
-- **THEN** those fields are absent from behavioral sources and the digests are equal
+- **WHEN** two configs differ only in `PortablePath`-marked fields
+- **THEN** those fields are absent from behavioral sources and the digests are
+  equal
 
 ### Requirement: Verifiable metadata sidecar
 `_metadata.json` SHALL validate strictly, preserve ordered numeric class
@@ -132,21 +130,24 @@ exported portable-model bytes; no checkpoint ID SHALL be generated.
 - **THEN** both byte identities are recorded without interchangeability
 
 ### Requirement: Command-aware config identity
-`config_hash` SHALL cover only active-command resolved behavior, excluding
-output blocks, generated runtime identities, completed input options, and
-inactive command fields.
+`config_hash` SHALL be declared as a pure (`reads_inputs=False`) command-scoped
+Honbu `FieldHash` covering only active-command behavioral fields, excluding
+output blocks, `output_root`, `prepared_cache_root`, `experiment.name`,
+`training.device`, `rendering`, `prediction`, generated runtime identities,
+and inactive command branches.
 
 #### Scenario: Output directory changes
-- **WHEN** only output placement changes
-- **THEN** config hash and ID remain unchanged
+- **WHEN** only output placement, `experiment.name`, or `training.device`
+  changes
+- **THEN** `config_hash` and `config_id` remain unchanged
 
 ### Requirement: Current config identity
-The versioned command-aware source SHALL be a projection of the resolved config
-in its own key namespace: it SHALL omit `SatiPath`-marked portable paths and
-`HASH_DERIVED` generated/derived fields, substitute a local initialization
-checkpoint's byte hash or a stable library asset name for `model.weights`, and
-include only the active command's behavioral blocks. It SHALL NOT wrap fields
-under a synthetic `config`/`recipe` envelope.
+`config_hash` SHALL project active-command fields in the config's bare key
+namespace without synthetic wrappers, omit `PortablePath`-marked fields
+(including local `model.weights.uri`), include library weight asset names when
+`source=library`, and hash `recombination.prefer_whole_boxes` and
+`recombination.drop_tile_edge_boxes` unconditionally. Initialization checkpoint
+bytes SHALL be recorded separately in Wave 2 `init_checkpoint_hash`.
 
 #### Scenario: Checkout relocation
 - **WHEN** equivalent behavior resolves under two roots
@@ -155,6 +156,11 @@ under a synthetic `config`/`recipe` envelope.
 #### Scenario: Bare namespace
 - **WHEN** a config-hash source is produced
 - **THEN** its top-level keys are config field names, not a `config` wrapper
+
+#### Scenario: Local initialization checkpoint recorded separately
+- **WHEN** training runs with `model.weights.source=checkpoint`
+- **THEN** `config_hash` stays pure (`reads_inputs=False`) and the checkpoint
+  file's bytes are recorded in `init_checkpoint_hash` in `manifest.json`
 
 ### Requirement: Model compatibility projection
 `model_config_hash` SHALL cover buildable architecture, resolved input shape,
@@ -166,24 +172,32 @@ recombination, and output policy.
 - **THEN** model hashes match while config hashes may differ
 
 ### Requirement: Current model and compatibility identities
-The system SHALL provide `version`-stamped `dataset_hash`,
-`prepared_dataset_hash`, `target_schema_hash`, `class_mapping_hash`,
-`model_config_hash`, `preprocessing_hash`, `checkpoint_hash`, optional
-`model_hash`, and scope-specific `recombination_hash`, each source built with the
-shared canonical mechanics.
+The Honbu `HashRegistry` SHALL declare pure `config_hash`,
+`target_schema_hash`, `model_config_hash`, `preprocessing_hash`,
+`effective_preprocessing_hash`, and fanned `recombination_hash`
+(`level_merge`, `final_merge`), plus Wave 2 input-reading `dataset_hash`,
+`prepared_dataset_hash`, `class_mapping_hash`, `init_checkpoint_hash`,
+`checkpoint_hash`, and optional `model_hash`.
 
 #### Scenario: Version update
 - **WHEN** a source definition changes
 - **THEN** its `version` and digest change
 
 ### Requirement: Read-only artifact inspection
-`sati inspect` SHALL summarize configs, products, slices, results, checkpoints,
-and exports without a forward pass or write; JSON uses `--format json`.
+`sati inspect` SHALL summarize configs, config drift, N-way config comparisons,
+products, slices, results (reading Honbu's `manifest.json`), and checkpoints
+or exports (`inspect checkpoint <path_or_run_dir>`, renamed from `inspect
+model`) without a forward pass or write; JSON uses `--format json`.
 
 #### Scenario: Results inspection
 - **WHEN** a canonical results path or run is inspected
-- **THEN** tables, identities, hash verification, metrics, and lifecycle are
-  summarized
+- **THEN** tables, identities, hash verification, metrics, and Honbu
+  `manifest.json` lifecycle state are summarized
+
+#### Scenario: Checkpoint inspection from run directory
+- **WHEN** `sati inspect checkpoint <run_dir> --format json` runs
+- **THEN** it resolves `best_checkpoint` / `checkpoint_metadata.json` (or
+  `inference_config.yaml` for an export) without loading checkpoint tensors
 
 ### Requirement: Declared unhashed behavioral configuration
 The per-slice prediction parameters SHALL be recorded in every run's resolved

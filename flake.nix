@@ -23,6 +23,7 @@
         devShells.default = pkgs.mkShell {
           packages = [
             python
+            pkgs.git
             pkgs.ruff
             pkgs.stdenv.cc.cc.lib
             pkgs.zlib
@@ -57,7 +58,7 @@
             export PATH="${pkgs.ruff}/bin:$PATH"
 
             # Install core + all non-torch extras (dev, synth) if not already present.
-            if ! python -c "import sati" 2>/dev/null; then
+            if ! python -c "import sati, honbu" 2>/dev/null; then
               echo "Installing sati[dev,synth]..."
               pip install -e '.[dev,synth]' --quiet
             fi

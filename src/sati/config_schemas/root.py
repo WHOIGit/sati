@@ -1,46 +1,47 @@
-"""Strict SATI configuration schemas.
+"""Strict SATI configuration schemas built on Honbu primitives.
 
-The authored and resolved forms share one Pydantic tree. Fields marked
-``ResolvedOnlyMarker`` may be absent from authored YAML and are populated by
-the resolver. All filesystem paths use ``SatiPath`` so path canonicalization
-and resolution remain type-driven.
+The authored and resolved forms share one :class:`honbu.StrictModel` tree.
+All filesystem paths carry Honbu's ``PortablePath`` (``PORTABLE_PATH``) marker,
+directives carry ``DIRECTIVE``, and resolver-populated fields carry
+``RESOLVED_ONLY`` / ``DERIVED`` so hashing, path absolutization, and comparison
+remain type-driven with zero custom marker walkers.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated, Literal, get_args, get_origin
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
-
-
-class SatiPathMarker:
-    """A field whose value is a filesystem path."""
-
-
-class HashDerivedMarker:
-    """A generated field excluded from behavioral config hashes."""
-
-
-class ResolvedOnlyMarker:
-    """A field populated by resolution rather than authored YAML."""
-
-
-SATI_PATH = SatiPathMarker()
-HASH_DERIVED = HashDerivedMarker()
-RESOLVED_ONLY = ResolvedOnlyMarker()
-
-SatiPath = Annotated[Path, SATI_PATH]
-ResolvedString = Annotated[str | None, HASH_DERIVED, RESOLVED_ONLY]
-ResolvedPath = Annotated[SatiPath | None, HASH_DERIVED, RESOLVED_ONLY]
+from honbu import (
+    DERIVED,
+    DIRECTIVE,
+    IDENTITY,
+    PORTABLE_PATH,
+    RESOLVED_ONLY,
+    TEMPLATED,
+    ExperimentConfig as HonbuExperimentConfig,
+    HashedRuntimeConfig,
+    OutputBlock,
+    OutputLeaf,
+    PortablePath,
+    ResolvedPath,
+    ResolvedString,
+    StrictModel,
+    TemplatedIdentity,
+    unmarked_path_fields,
+    validate_root_contract,
+)
+from pydantic import Field, model_validator
 
 
-class StrictModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+class ExperimentConfig(HonbuExperimentConfig):
+    """Names the family of runs a configuration belongs to.
 
+    Marked ``DIRECTIVE`` so renaming an experiment family moves neither
+    ``config_hash`` nor behavioral comparisons (harmonized with ``dojo``).
+    """
 
-class ExperimentConfig(StrictModel):
-    name: str = Field(min_length=1)
+    name: Annotated[str, DIRECTIVE] = Field(min_length=1)
 
 
 class TaskConfig(StrictModel):
@@ -50,19 +51,28 @@ class TaskConfig(StrictModel):
     type: Literal["object_detection"] = "object_detection"
 
 
-class RuntimeConfig(StrictModel):
+class SatiRuntimeConfig(HashedRuntimeConfig):
+    """SATI runtime block inheriting Honbu's identity markers.
+
+    Inherits ``run_id`` (``"{:coolname}"``), ``config_hash``
+    (``FromHash("config_hash")``), ``config_id``
+    (``"{runtime.config_hash:coolname}"``), and ``sweep_id`` with all Honbu
+    markers intact, while pinning ``seed`` default to ``0`` and omitting
+    ``command`` (which ``manifest.json`` owns per invocation).
+    """
+
     seed: int = 0
-    run_id: Annotated[str, HASH_DERIVED] = "{coolname:noseed}"
-    config_id: ResolvedString = None
-    command: ResolvedString = None
-    config_hash: ResolvedString = None
+
+
+# Backwards-convenient alias within SATI modules.
+RuntimeConfig = SatiRuntimeConfig
 
 
 class RawDataSourceConfig(StrictModel):
     format: Literal["coco", "yolo"]
-    uri: SatiPath
-    split_file: SatiPath | None = None
-    image_root: SatiPath | None = None
+    uri: PortablePath
+    split_file: PortablePath | None = None
+    image_root: PortablePath | None = None
     dataset_id: str | None = None
 
     @model_validator(mode="after")
@@ -73,10 +83,10 @@ class RawDataSourceConfig(StrictModel):
 
 
 class PreparedDataConfig(StrictModel):
-    uri: SatiPath | None = None
+    uri: PortablePath | None = None
     dataset_hash: ResolvedString = None
     prepared_dataset_hash: ResolvedString = None
-    prepared_dataset_id: ResolvedString = None
+    prepared_dataset_id: Annotated[ResolvedString, IDENTITY] = None
 
 
 class DataConfig(StrictModel):
@@ -131,15 +141,41 @@ class ModelArchitectureConfig(StrictModel):
 
 
 class ModelWeightsConfig(StrictModel):
+    """Weight initialization specification.
+
+    ``uri`` carries ``PORTABLE_PATH`` so local checkpoint paths (converted to
+    ``Path`` when ``source == "checkpoint"``) are absolutized by Honbu Phase 2
+    and excluded from pure ``config_hash`` (their bytes are recorded separately
+    in Wave 2 ``init_checkpoint_hash``). When ``source == "library"``, ``uri``
+    stays a plain ``str`` (so Phase 2 never absolutizes library asset names like
+    ``"yolo26n.pt"``), and the asset name is mirrored into ``library_name``
+    (``RESOLVED_ONLY`` without ``DERIVED``) so ``FieldHash("config_hash")`` and
+    behavioral comparisons track library weight selection automatically.
+    """
+
     source: Literal["none", "library", "checkpoint"] = "library"
-    uri: str | None = None
+    uri: Annotated[str | Path | None, PORTABLE_PATH] = None
+    library_name: Annotated[str | None, RESOLVED_ONLY] = None
 
     @model_validator(mode="after")
-    def _validate_uri(self) -> "ModelWeightsConfig":
-        if self.source == "checkpoint" and not self.uri:
-            raise ValueError("model.weights.uri is required when source=checkpoint")
-        if self.source == "none" and self.uri is not None:
-            raise ValueError("model.weights.uri must be absent when source=none")
+    def _validate_and_normalize(self) -> "ModelWeightsConfig":
+        if self.source == "checkpoint":
+            if not self.uri:
+                raise ValueError("model.weights.uri is required when source=checkpoint")
+            if not isinstance(self.uri, Path):
+                object.__setattr__(self, "uri", Path(self.uri))
+            object.__setattr__(self, "library_name", None)
+        elif self.source == "none":
+            if self.uri is not None:
+                raise ValueError("model.weights.uri must be absent when source=none")
+            object.__setattr__(self, "library_name", None)
+        else:  # source == "library"
+            if self.uri is not None:
+                if isinstance(self.uri, Path):
+                    object.__setattr__(self, "uri", str(self.uri))
+                object.__setattr__(self, "library_name", str(self.uri))
+            else:
+                object.__setattr__(self, "library_name", None)
         return self
 
 
@@ -178,12 +214,6 @@ class YoloAugmentConfig(StrictModel):
     erasing: float | None = Field(default=0.0, ge=0.0, le=1.0)
 
     def explicit_train_kwargs(self) -> dict:
-        # Forward every knob that carries a concrete value. ``None`` means
-        # "defer to Ultralytics' own default for this knob" — never pass it
-        # through (Ultralytics rejects ``knob=None`` for typed knobs, and
-        # ``auto_augment`` is a detection no-op). Filtering by value (not
-        # ``model_fields_set``) survives the resolver's dump→revalidate
-        # round-trip, which marks every field as explicitly set.
         dump = self.model_dump()
         return {name: value for name, value in dump.items() if value is not None}
 
@@ -192,12 +222,8 @@ class TrainingConfig(StrictModel):
     epochs: int = Field(default=100, ge=1)
     batch: int = Field(default=16, ge=1)
     lr: float | None = Field(default=None, gt=0.0)
-    device: str | None = None
-    # Early stopping. Ultralytics exposes a single integer knob: stop after this
-    # many epochs without val-fitness improvement. ``None`` defers to
-    # Ultralytics' own default (100). A concrete value is behaviorally relevant
-    # and so contributes to ``config_hash`` (unlike ``None``, which drops out
-    # under ``exclude_none``).
+    # Hardware placement is a directive, not experiment behavior.
+    device: Annotated[str | None, DIRECTIVE] = None
     patience: int | None = Field(default=None, ge=1)
     yolo_augment: YoloAugmentConfig = Field(default_factory=YoloAugmentConfig)
 
@@ -209,6 +235,8 @@ class RecombinationConfig(StrictModel):
     (design D16); ``greedy_nmm`` is selectable. ``max_merge_growth`` is inert
     under ``nms``. Thresholds are metric-neutral names on purpose — ``0.8`` is
     tuned for ``intersection_over_smaller``; an IoU config should set ``0.5``.
+    Both ``prefer_whole_boxes`` and ``drop_tile_edge_boxes`` are hashed
+    unconditionally.
     """
 
     method: Literal["nms", "greedy_nmm"] = "nms"
@@ -220,14 +248,7 @@ class RecombinationConfig(StrictModel):
     max_merge_growth: float = Field(default=8.0, ge=1.0)
     confidence_threshold: float = Field(default=0.05, ge=0.0, le=1.0)
     class_agnostic: bool = True
-    # When a cluster's top-scoring box is cut by an interior tile border, take
-    # the geometry of the best member seen whole instead; if every member is
-    # cut, take the growth-bounded cluster envelope. Score and class stay the
-    # winner's. Hashed only when on, so existing identities are unchanged.
     prefer_whole_boxes: bool = False
-    # After cross-level matching, drop final detections whose box is still cut
-    # by an interior tile border. Requires prefer_whole_boxes: without it a cut
-    # winner may have absorbed the whole box, and dropping it loses the object.
     drop_tile_edge_boxes: bool = False
 
     @model_validator(mode="after")
@@ -242,18 +263,10 @@ class RecombinationConfig(StrictModel):
 class PredictionConfig(StrictModel):
     """Per-slice NMS, applied by the backend before SATI sees any box.
 
-    These were previously left to the backend library's own defaults, so a
-    behavioral input was absent from every config, every resolved artifact, and
-    every hash — and an upstream default change could move detections with every
-    digest unchanged. Defaults here reproduce Ultralytics' current values exactly,
-    so adopting this block alone changes nothing; pinning them is what freezes
-    SATI against that drift.
-
-    Deliberately **not hashed**: ``prediction`` appears in no entry of
-    ``hashing._ACTIVE_BLOCKS``, so two runs differing only here carry equal
-    identities and different detections. That gap is accepted for now and is
-    guarded by a test; the values are still recorded per run in
-    ``config/resolved.yaml``.
+    Deliberately **not hashed** (marked ``DIRECTIVE`` on :class:`RootConfig` and
+    absent from every ``ACTIVE_BLOCKS`` entry): two runs differing only here
+    carry equal identities and different detections. Guarded by a test; values
+    remain recorded per run in ``config/resolved.yaml``.
     """
 
     iou: float = Field(default=0.7, ge=0.0, le=1.0)
@@ -261,13 +274,7 @@ class PredictionConfig(StrictModel):
 
 
 class EvaluationConfig(StrictModel):
-    """Scoring knobs for ``sati eval``; they change metrics, never detections.
-
-    ``max_detections_per_frame`` is the COCOeval ``maxDets`` cap behind every
-    reported AP. pycocotools' stock 100 silently caps recall on dense full
-    frames (ichthyolith validation frames reach 420 GT boxes), so SATI
-    defaults to 1000.
-    """
+    """Scoring knobs for ``sati eval``; they change metrics, never detections."""
 
     max_detections_per_frame: int = Field(default=1000, ge=1)
 
@@ -277,13 +284,7 @@ class ResultsConfig(StrictModel):
 
 
 class RenderKindsConfig(StrictModel):
-    """Which pipeline-state overlays to emit (infer-render-artifacts D1/D2).
-
-    The five kinds are a 2x2 plus the final image: ``raw_level``/``level`` per
-    level, ``raw_levels_stacked``/``levels_stacked`` across levels on the
-    full-resolution canvas, and ``final``. Turning one off removes those files
-    and nothing else -- rendering never feeds anything downstream.
-    """
+    """Which pipeline-state overlays to emit (infer-render-artifacts D1/D2)."""
 
     raw_level: bool = True
     level: bool = True
@@ -295,103 +296,64 @@ class RenderKindsConfig(StrictModel):
 class RenderingConfig(StrictModel):
     """Detection overlays: which images exist, not how they look (D5).
 
-    SATI owns structure -- the artifact set, layout, naming, canvas, and the
-    confidence filter. Visual style, the label template, and output encoding
-    belong to coconut-crab's own TOML, reached through ``style_config``; SATI
-    does not re-validate its contents.
-
-    Two gates, on purpose. ``enabled`` is the global switch; the per-command
-    default lives on the ``artifacts`` output leaf, which is enabled for
-    ``infer`` and disabled for ``eval`` (D8) exactly as ``figures`` already is.
-    Rendering runs only when both are on.
-
-    Deliberately **not hashed**: ``rendering`` appears in no entry of
-    ``hashing._ACTIVE_BLOCKS``, because rendering cannot change a detection, a
-    metric, or a result row -- so an overlay must not invalidate a result. That
-    is a requirement of the ``detection-rendering`` capability, guarded by a
-    test, and it is what makes ``style_config`` free to change.
+    Deliberately **not hashed** (marked ``DIRECTIVE`` on :class:`RootConfig` and
+    absent from every ``ACTIVE_BLOCKS`` entry): rendering is downstream
+    observation and never invalidates results.
     """
 
     enabled: bool = True
     kinds: RenderKindsConfig = Field(default_factory=RenderKindsConfig)
-    style_config: SatiPath | None = None
+    style_config: PortablePath | None = None
 
 
-class OutputLeafConfig(StrictModel):
-    enabled: bool = True
-    dir: SatiPath | None = None
+class PrepareOutputsConfig(OutputBlock):
+    dir_template: Annotated[str | None, DIRECTIVE] = "{data.prepared.prepared_dataset_id}"
 
 
-class OutputBlockConfig(StrictModel):
-    dir: SatiPath | None = None
-    dir_template: str | None = None
-
-    @model_validator(mode="after")
-    def _has_dir_source(self) -> "OutputBlockConfig":
-        if self.dir is None and self.dir_template is None:
-            raise ValueError("an output block requires dir or dir_template")
-        return self
-
-
-class PrepareOutputsConfig(OutputBlockConfig):
-    dir_template: str | None = "./.cache/prepared_datasets/{data.prepared.prepared_dataset_id}"
-
-
-class TrainingOutputsConfig(OutputBlockConfig):
-    dir_template: str | None = "{experiment.name}/{timestamp}_{runtime.run_id}"
-    checkpoints: OutputLeafConfig = Field(
-        default_factory=lambda: OutputLeafConfig(dir=Path("checkpoints"))
+class TrainingOutputsConfig(OutputBlock):
+    dir_template: Annotated[str | None, DIRECTIVE] = (
+        "{experiment.name}/{:timestamp}_{runtime.run_id}"
     )
-    metrics: OutputLeafConfig = Field(
-        default_factory=lambda: OutputLeafConfig(dir=Path("metrics"))
+    checkpoints: OutputLeaf = Field(default_factory=lambda: OutputLeaf(dir=Path("checkpoints")))
+    metrics: OutputLeaf = Field(default_factory=lambda: OutputLeaf(dir=Path("metrics")))
+    figures: OutputLeaf = Field(
+        default_factory=lambda: OutputLeaf(enabled=True, dir=Path("figures"))
     )
-    figures: OutputLeafConfig = Field(
-        default_factory=lambda: OutputLeafConfig(enabled=True, dir=Path("figures"))
+    backend: OutputLeaf = Field(default_factory=lambda: OutputLeaf(dir=Path("backend")))
+
+
+class EvalOutputsConfig(OutputBlock):
+    dir_template: Annotated[str | None, DIRECTIVE] = (
+        "{experiment.name}/{:timestamp}_{runtime.run_id}_eval"
     )
-    backend: OutputLeafConfig = Field(
-        default_factory=lambda: OutputLeafConfig(dir=Path("backend"))
+    results: OutputLeaf = Field(default_factory=lambda: OutputLeaf(dir=Path("results")))
+    metrics: OutputLeaf = Field(default_factory=lambda: OutputLeaf(dir=Path("metrics")))
+    figures: OutputLeaf = Field(
+        default_factory=lambda: OutputLeaf(enabled=False, dir=Path("figures"))
+    )
+    artifacts: OutputLeaf = Field(
+        default_factory=lambda: OutputLeaf(enabled=False, dir=Path("artifacts"))
     )
 
 
-class EvalOutputsConfig(OutputBlockConfig):
-    dir_template: str | None = "{experiment.name}/{timestamp}_{runtime.run_id}_eval"
-    results: OutputLeafConfig = Field(
-        default_factory=lambda: OutputLeafConfig(dir=Path("results"))
+class InferOutputsConfig(OutputBlock):
+    dir_template: Annotated[str | None, DIRECTIVE] = (
+        "{experiment.name}/{:timestamp}_{runtime.run_id}_infer"
     )
-    metrics: OutputLeafConfig = Field(
-        default_factory=lambda: OutputLeafConfig(dir=Path("metrics"))
+    results: OutputLeaf = Field(default_factory=lambda: OutputLeaf(dir=Path("results")))
+    figures: OutputLeaf = Field(
+        default_factory=lambda: OutputLeaf(enabled=False, dir=Path("figures"))
     )
-    figures: OutputLeafConfig = Field(
-        default_factory=lambda: OutputLeafConfig(enabled=False, dir=Path("figures"))
-    )
-    # Overlays off by default for eval: it runs a whole split, and rendering every
-    # frame's full level stack would silently produce hundreds of gigapixel JPEGs
-    # and dominate runtime (D8).
-    artifacts: OutputLeafConfig = Field(
-        default_factory=lambda: OutputLeafConfig(enabled=False, dir=Path("artifacts"))
+    artifacts: OutputLeaf = Field(
+        default_factory=lambda: OutputLeaf(enabled=True, dir=Path("artifacts"))
     )
 
 
-class InferOutputsConfig(OutputBlockConfig):
-    dir_template: str | None = "{experiment.name}/{timestamp}_{runtime.run_id}_infer"
-    results: OutputLeafConfig = Field(
-        default_factory=lambda: OutputLeafConfig(dir=Path("results"))
+class ExportOutputsConfig(OutputBlock):
+    dir_template: Annotated[str | None, DIRECTIVE] = (
+        "{experiment.name}/{:timestamp}_{runtime.run_id}_export"
     )
-    figures: OutputLeafConfig = Field(
-        default_factory=lambda: OutputLeafConfig(enabled=False, dir=Path("figures"))
-    )
-    # On by default: `infer` runs over explicit ad-hoc imagery, usually one frame,
-    # where looking at it is the whole point (D8).
-    artifacts: OutputLeafConfig = Field(
-        default_factory=lambda: OutputLeafConfig(enabled=True, dir=Path("artifacts"))
-    )
-
-
-class ExportOutputsConfig(OutputBlockConfig):
-    dir_template: str | None = "{source_run_dir}/exports/{timestamp}_{runtime.run_id}"
-    models: OutputLeafConfig = Field(
-        default_factory=lambda: OutputLeafConfig(dir=Path("models"))
-    )
+    models: OutputLeaf = Field(default_factory=lambda: OutputLeaf(dir=Path("models")))
 
 
 CommandName = Literal["prepare", "convert", "train", "eval", "infer", "export"]
@@ -400,24 +362,31 @@ CommandName = Literal["prepare", "convert", "train", "eval", "infer", "export"]
 class RootConfig(StrictModel):
     experiment: ExperimentConfig
     task: TaskConfig = Field(default_factory=TaskConfig)
-    runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
+    runtime: SatiRuntimeConfig = Field(default_factory=SatiRuntimeConfig)
     data: DataConfig
     slicing: SlicingConfig
     model: ModelConfig
     training: TrainingConfig
     recombination: RecombinationConfig
-    prediction: PredictionConfig = Field(default_factory=PredictionConfig)
+    prediction: Annotated[PredictionConfig, DIRECTIVE] = Field(default_factory=PredictionConfig)
     evaluation: EvaluationConfig = Field(default_factory=EvaluationConfig)
     results: ResultsConfig = Field(default_factory=ResultsConfig)
-    rendering: RenderingConfig = Field(default_factory=RenderingConfig)
-    output_root: SatiPath = Path("./runs")
+    rendering: Annotated[RenderingConfig, DIRECTIVE] = Field(default_factory=RenderingConfig)
+    output_root: PortablePath = Path("./runs")
+    prepared_cache_root: PortablePath = Path("./.cache/prepared_datasets")
     prepare_outputs: PrepareOutputsConfig = Field(default_factory=PrepareOutputsConfig)
     training_outputs: TrainingOutputsConfig = Field(default_factory=TrainingOutputsConfig)
     eval_outputs: EvalOutputsConfig = Field(default_factory=EvalOutputsConfig)
     infer_outputs: InferOutputsConfig = Field(default_factory=InferOutputsConfig)
     export_outputs: ExportOutputsConfig = Field(default_factory=ExportOutputsConfig)
 
-    def output_for(self, command: CommandName) -> OutputBlockConfig:
+    @model_validator(mode="after")
+    def _default_model_imgsz(self) -> "RootConfig":
+        if self.model.imgsz is None:
+            self.model.imgsz = self.slicing.nominal_slice_size
+        return self
+
+    def output_for(self, command: CommandName) -> OutputBlock:
         attribute = {
             "prepare": "prepare_outputs",
             "convert": "prepare_outputs",
@@ -429,63 +398,51 @@ class RootConfig(StrictModel):
         return getattr(self, attribute)
 
 
-def _annotation_has_marker(annotation: object, marker_type: type) -> bool:
-    if get_origin(annotation) is Annotated:
-        args = get_args(annotation)
-        if any(isinstance(marker, marker_type) for marker in args[1:]):
-            return True
-        return _annotation_has_marker(args[0], marker_type)
-    return any(_annotation_has_marker(arg, marker_type) for arg in get_args(annotation))
+validate_root_contract(RootConfig)
 
-
-def _model_classes_in(annotation: object) -> list[type[BaseModel]]:
-    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-        return [annotation]
-    out: list[type[BaseModel]] = []
-    for arg in get_args(annotation):
-        out.extend(_model_classes_in(arg))
-    return out
-
-
-def annotated_field_paths(
-    model_cls: type[BaseModel],
-    marker_type: type,
-    _prefix: tuple[str, ...] = (),
-) -> list[tuple[str, ...]]:
-    paths: list[tuple[str, ...]] = []
-    for name, field in model_cls.model_fields.items():
-        here = _prefix + (name,)
-        if any(isinstance(marker, marker_type) for marker in field.metadata) or (
-            _annotation_has_marker(field.annotation, marker_type)
-        ):
-            paths.append(here)
-            continue
-        for submodel in _model_classes_in(field.annotation):
-            paths.extend(annotated_field_paths(submodel, marker_type, here))
-    return paths
-
-
-def _annotation_contains_type(annotation: object, target: type) -> bool:
-    if annotation is target:
-        return True
-    if get_origin(annotation) is Annotated:
-        return _annotation_contains_type(get_args(annotation)[0], target)
-    return any(_annotation_contains_type(arg, target) for arg in get_args(annotation))
-
-
-def bare_path_fields(
-    model_cls: type[BaseModel],
-    _prefix: tuple[str, ...] = (),
-) -> list[tuple[str, ...]]:
-    offenders: list[tuple[str, ...]] = []
-    for name, field in model_cls.model_fields.items():
-        here = _prefix + (name,)
-        has_path = _annotation_contains_type(field.annotation, Path)
-        has_marker = any(isinstance(marker, SatiPathMarker) for marker in field.metadata) or (
-            _annotation_has_marker(field.annotation, SatiPathMarker)
-        )
-        if has_path and not has_marker:
-            offenders.append(here)
-        for submodel in _model_classes_in(field.annotation):
-            offenders.extend(bare_path_fields(submodel, here))
-    return offenders
+__all__ = [
+    "DERIVED",
+    "DIRECTIVE",
+    "IDENTITY",
+    "PORTABLE_PATH",
+    "RESOLVED_ONLY",
+    "TEMPLATED",
+    "AutoLevelPolicyConfig",
+    "CommandName",
+    "DataConfig",
+    "EvalOutputsConfig",
+    "EvaluationConfig",
+    "ExperimentConfig",
+    "ExportOutputsConfig",
+    "InferOutputsConfig",
+    "LevelPolicyConfig",
+    "ModelArchitectureConfig",
+    "ModelConfig",
+    "ModelWeightsConfig",
+    "OutputBlock",
+    "OutputLeaf",
+    "PortablePath",
+    "PredictionConfig",
+    "PrepareOutputsConfig",
+    "PreparedDataConfig",
+    "RawDataSourceConfig",
+    "RecombinationConfig",
+    "RenderKindsConfig",
+    "RenderingConfig",
+    "ResolvedPath",
+    "ResolvedString",
+    "ResultsConfig",
+    "RootConfig",
+    "RuntimeConfig",
+    "SatiRuntimeConfig",
+    "SlicingConfig",
+    "StartThenGeometricLevelPolicyConfig",
+    "StrictModel",
+    "TaskConfig",
+    "TemplatedIdentity",
+    "TrainingConfig",
+    "TrainingOutputsConfig",
+    "YoloAugmentConfig",
+    "unmarked_path_fields",
+    "validate_root_contract",
+]

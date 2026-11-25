@@ -28,7 +28,9 @@ def _cfg(tmp_path, overrides=()):
             "slicing.nominal_slice_size=128",
             "slicing.size_gate_px=4",
             "slicing.min_area_ratio=0.2",
-            f"eval_outputs.dir={tmp_path}/run",
+            f"output_root={tmp_path}",
+            "eval_outputs.dir=run",
+            "eval_outputs.dir_template=null",
             *overrides,
         ],
         command="eval",
@@ -217,7 +219,7 @@ def test_eval_re_slices_without_re_preparation(tmp_path):
     # same prepared product, denser pyramid, no re-prepare
     re_sliced = _cfg(
         tmp_path,
-        ["slicing.overlap_ratio=0.4", f"eval_outputs.dir={tmp_path}/run_resliced"],
+        ["slicing.overlap_ratio=0.4", "eval_outputs.dir=run_resliced"],
     )
     re_sliced_rows = _eval_rows(tmp_path, re_sliced, checkpoint, "run_resliced")
 

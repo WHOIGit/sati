@@ -107,7 +107,7 @@ class UltralyticsBackend:
         if weights.source == "none":
             return f"{cfg.model.architecture.name}.yaml"
         if weights.uri:
-            return weights.uri
+            return str(weights.uri)
         return f"{cfg.model.architecture.name}.pt"
 
     def train(

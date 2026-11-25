@@ -25,7 +25,7 @@ kinds:
   levels_stacked: true
   final: true
 
-# A coconut-crab render TOML. `null` uses coconut-crab's own defaults. Point this at
-# the packaged example to start from:
-#   rendering.style_config=src/sati/config_defaults/rendering/style-example.toml
+# A coconut-crab render TOML. `null` uses coconut-crab's own defaults. After
+# `sati init`, edit `./configs/rendering/style.toml` and point this at it:
+#   rendering.style_config=./configs/rendering/style.toml
 style_config: null

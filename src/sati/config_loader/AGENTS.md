@@ -1,24 +1,21 @@
-# src/sati/config_loader — compose → validate → resolve
+# src/sati/config_loader — Honbu Config & Resolution Adapter
 
 ## Purpose
 
-Turns CLI selectors/overrides into a validated, path-resolved `RootConfig`. Structure mirrors dojo's `config_loader` (per Sidney's preference).
+Thin SATI adapter over Honbu's `load_config` and `resolve` pipelines plus SATI's two-step `prepare` dataset-identity pre-resolve and reuse check.
 
-- `compositor.py` — Hydra Compose API (no `@hydra.main`, no multirun), searchpath fallthrough, `--resolved-config` loading.
-- `resolver.py` — command context, identities, templates, type-driven `SatiPath` resolution, and derived values.
-- `conductor.py` — side-effect-free compose → validate → resolve and provenance context.
+- `conductor.py` — `resolve_sati_config`, `resolve_configuration`, `compose_and_resolve`, `pre_resolve_prepared_identity`, `prepared_product_reusable`, `check_authored_invariants`, and `PreparedIdentity`.
 
 ## Ownership
 
-Owns composition and resolution. Does not own the schema (`config_schemas/`), the packaged YAML (`config_defaults/`), or hashing (`sati/hashing.py`).
+Owns SATI-specific config loading glue and `prepare`'s dataset-identity pre-resolve seam. Does not own the schema (`config_schemas/`), packaged defaults (`config_defaults/`), project spine (`sati/project.py`), hashing (`sati/hashing.py`), or general Hydra composition/resolution (`honbu.flow`).
 
 ## Local Contracts
 
-- Config dir precedence: repeatable explicit `--config-dir` → automatic project `./configs` → packaged defaults; the primary-owning directory is reordered first for Hydra.
-- `experiment=name`, authored `--config`, and exact `--resolved-config` are exclusive roots. Selector-less composition uses packaged `config.yaml`.
-- All Hydra usage ends inside `compositor.py`; downstream code sees only typed `RootConfig`.
-- `--resolved-config` revalidates and preserves command, IDs, hashes, and paths verbatim and rejects behavioral overrides.
-- Resolution does not write. Lifecycle code persists `config/resolved.yaml` as worker authority after collision validation.
+- All Hydra composition, search-path precedence (`--config-dir` → `./configs` → packaged defaults), and 8-phase resolution live in `honbu.flow`; SATI does not duplicate them.
+- `pre_resolve_prepared_identity` computes `dataset_hash`, `prepared_dataset_hash`, and `prepared_dataset_id` from raw source (or reads existing `<data.prepared.uri>/manifests/_metadata.json`), runs `check_authored_invariants` before injecting those `RESOLVED_ONLY` fields into the resolve mapping, and keeps `loaded.composed` pure. It is never called during read-only `inspect config`.
+- `prepared_product_reusable` verifies `<target>/manifest.json` (`state == "completed"`, matching `prepared_dataset_hash`) plus required `yolo/data.yaml` and `manifests/_metadata.json` files before short-circuiting `sati prepare`.
+- Resolution never writes to disk; Honbu's `open_run` writes `config/{composed.yaml,resolved.yaml,cli.txt,hashes/*.json}` and `manifest.json` after collision/scope validation.
 
 ## Verification
 

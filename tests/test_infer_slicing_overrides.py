@@ -67,17 +67,23 @@ def _arm_config(tmp_path, *, start_scale=TRAINED_START_SCALE, factor=TRAINED_FAC
 
 
 def _resolution(tmp_path, overrides=(), *, command="infer", config_file=None):
-    return resolve_configuration(
+    extra = (
+        [f"output_root={tmp_path}", "training_outputs.dir=run", "training_outputs.dir_template=null"]
+        if command == "train"
+        else [f"output_root={tmp_path}"]
+    )
+    _, res, _ = resolve_configuration(
         [
             "data.source.uri=unused.json",
             f"data.prepared.uri={tmp_path}/prepared",
-            f"training_outputs.dir={tmp_path}/run",
+            *extra,
             *overrides,
         ],
         command=command,
         config_file=config_file or _arm_config(tmp_path),
         base_dir=tmp_path,
     )
+    return res
 
 
 def _re_sliced(tmp_path, *, command="infer"):

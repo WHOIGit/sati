@@ -390,16 +390,20 @@ def materialize_dataset(
     return dataset_root
 
 
-def execute_prepare(cfg: RootConfig) -> tuple[Path, dict[int, int]]:
+def execute_prepare(
+    cfg: RootConfig,
+    *,
+    dataset: IngestedDataset | None = None,
+) -> tuple[Path, dict[int, int]]:
     """``sati prepare`` (§5): ingest → resolve splits → materialize into the run
     directory. Returns ``(dataset_root, per-level slice counts)`` — the counts
     are the §8 scale-starvation diagnostic."""
     from sati.manifests import read_manifest
 
-    dataset = load_source_dataset(cfg)
+    loaded_dataset = dataset if dataset is not None else load_source_dataset(cfg)
     if cfg.prepare_outputs.dir is None:
         raise IngestError("prepare_outputs.dir was not resolved")
-    root = materialize_dataset(dataset, cfg, cfg.prepare_outputs.dir)
+    root = materialize_dataset(loaded_dataset, cfg, cfg.prepare_outputs.dir)
     slices = read_manifest(root / "manifests" / "slices.parquet", SLICES_SCHEMA)
     per_level: dict[int, int] = {}
     for level in slices.column("level").to_pylist():

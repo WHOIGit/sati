@@ -8,29 +8,26 @@ the installed `sati` command surface.
 ## Requirements
 
 ### Requirement: Strict composed configuration
-The system SHALL compose through the Hydra Compose API, validate against strict
-Pydantic models with unknown fields forbidden, and pass only a typed
-`RootConfig` beyond the configuration boundary.
+The system SHALL compose through `honbu.flow` (`ProjectSpec`) anchored by a
+runnable packaged `config.yaml` (without OmegaConf `???` placeholders or
+`experiment/example.yaml`), validate against `honbu.StrictModel` `RootConfig`,
+and default `model.imgsz` to `slicing.nominal_slice_size` inside `RootConfig`'s
+`@model_validator(mode="after")`.
 
 #### Scenario: Unsupported key
 - **WHEN** authored YAML or an inline override contains an unsupported key
 - **THEN** configuration fails before pipeline work begins
 
-### Requirement: Hybrid experiment root selection
-The system SHALL use packaged `config.yaml` when no root is selected and SHALL
-promote `experiment=<name>` to the full root `experiment/<name>.yaml`; named
-experiments SHALL be the standard project workflow and carry mandatory
-`experiment.name`.
-
-#### Scenario: Project experiment
-- **WHEN** a caller runs `sati train experiment=v1/manual/baseline`
-- **THEN** `./configs/experiment/v1/manual/baseline.yaml` is selected
-  without requiring `--config-dir configs`
+#### Scenario: Runnable packaged default without placeholders
+- **WHEN** `sati inspect config` runs with no arguments or overrides
+- **THEN** packaged `config.yaml` composes and validates cleanly without
+  `MissingMandatoryValue` errors
 
 ### Requirement: Current config search precedence
 The system SHALL search repeatable explicit `--config-dir` entries, then
-project-local `./configs`, then packaged `sati/config_defaults`, moving the
-directory owning the selected primary root first for Hydra composition.
+project-local `./configs`, then packaged `sati/config_defaults` via
+`honbu.flow.build_search_path`, with standalone file roots searching
+`[target.parent, *extra_dirs, ./configs, packaged]`.
 
 #### Scenario: Local group shadows packaged group
 - **WHEN** a local and packaged group option have the same name
@@ -38,98 +35,180 @@ directory owning the selected primary root first for Hydra composition.
   to packaged defaults
 
 ### Requirement: Authored root file
-Config-aware commands SHALL accept `--config FILE` as an authored Hydra root,
-compose its defaults against the normal search path, and apply ordinary inline
-overrides afterward.
+Config-aware commands SHALL accept `-c` / `--config FILE` as an exact
+filesystem path to an authored Hydra root (no extension guessing), compose its
+defaults against `[FILE.parent, *extra_dirs, ./configs, packaged]`, and apply
+ordinary inline overrides afterward.
 
 #### Scenario: External authored root
-- **WHEN** a YAML file outside every search directory is passed with `--config`
-- **THEN** its parent becomes primary while normal group fallbacks remain
-  available
+- **WHEN** a YAML file outside every search directory is passed with `-c` /
+  `--config`
+- **THEN** its parent becomes primary while local and packaged group fallbacks
+  remain available
 
 ### Requirement: Exclusive root sources
-`--config`, `--resolved-config`, and `experiment=<name>` SHALL be mutually
-exclusive root sources.
+Positional `[CONFIG]` (or `[RUN_DIR]`), `-c` / `--config`, `--resolved`, and
+`--fork-from` SHALL be mutually exclusive configuration sources enforced via
+`honbu.cli.select_config_source`.
 
 #### Scenario: Conflicting roots
-- **WHEN** a caller supplies more than one root source
+- **WHEN** a caller supplies more than one configuration source
 - **THEN** composition fails naming the conflict
 
 ### Requirement: Inline override dash rule
-Hydra override grammar SHALL be dash-free; dash-prefixed tokens SHALL be Typer
-options and unknown dash-prefixed tokens SHALL fail as CLI errors.
+Every Hydra-accepting command SHALL use `honbu.cli.presets.HYDRA_CONTEXT_SETTINGS`
+and `honbu.cli.split_dash_rule` so dash-free `key=value` / `+group=name` /
+`~key` tokens route to Hydra while unknown dash-prefixed tokens refuse cleanly.
 
 #### Scenario: Mixed options and overrides
 - **WHEN** a caller supplies `training.epochs=10 --checkpoint ./best.pt`
-- **THEN** only the first token reaches Hydra
+- **THEN** only the override token reaches Hydra and unknown dash-prefixed
+  tokens are refused cleanly
 
 ### Requirement: Command I/O is not experiment policy
-The CLI SHALL represent completed checkpoints, ad-hoc inference inputs,
-conversion targets, and artifact format selections as Typer options rather
-than experiment configuration.
+The CLI SHALL represent completed checkpoints (`--checkpoint`), ad-hoc
+inference inputs (`--input`), conversion targets (`--output`, `--to`), and
+export formats (`--format`) as Typer options rather than experiment config.
 
 #### Scenario: Evaluate a checkpoint
-- **WHEN** `sati eval experiment=manual --checkpoint ./best.pt` runs
+- **WHEN** `sati eval --checkpoint ./best.pt` runs (or `sati eval <run_dir>`)
 - **THEN** the checkpoint does not mutate model initialization config
 
 ### Requirement: Current root schema
-The strict root SHALL contain `experiment`, `task`, `runtime`, `data`,
-`slicing`, `model`, `training`, `recombination`, `prediction`, `results`,
-`rendering`, `output_root`, and the five command output blocks; legacy
-`output.run_dir`, root `run_id`, and `training.seed` SHALL be absent. The
-`rendering` block SHALL carry a global switch, per-artifact-kind toggles, and a
-portable path to the rendering library's own style configuration, whose contents
-the root schema SHALL NOT re-validate.
+The strict `honbu.StrictModel` root SHALL contain `experiment`, `task`,
+`runtime` (`HashedRuntimeConfig` with `config_id`, omitting `runtime.command`),
+`data`, `slicing`, `model`, `training`, `recombination`, `prediction`,
+`evaluation`, `results`, `rendering`, `output_root`, `prepared_cache_root`, and
+the five `honbu.OutputBlock` output blocks. `rendering.style_config` SHALL be
+a `PortablePath` whose TOML contents SATI does not re-validate.
 
 #### Scenario: Legacy output key
-- **WHEN** an authored config contains `output.run_dir`
+- **WHEN** an authored config contains `output.run_dir` or `runtime.command`
 - **THEN** strict validation fails
 
 #### Scenario: Style configuration contents
 - **WHEN** a config points at a rendering style file
-- **THEN** the root schema validates only that it is a path, leaving its keys to
-  the rendering library
+- **THEN** the root schema validates only that it is a `PortablePath`, leaving
+  its keys to the rendering library
 
 ### Requirement: Resolved config artifact
-Resolution SHALL be command-aware and side-effect-free until a mutating command
-passes collision checks. Persisted `config/resolved.yaml` SHALL be the
-authoritative immutable worker config; `composed.yaml` is branching provenance
-and `resolved.json` is a rendering of the same resolved tree. Config inspection
-SHALL NOT ingest the raw dataset: dataset-derived identities and any path that
-depends on them SHALL be reported as deferred rather than computed.
+Resolution SHALL run through pure `honbu.flow.resolve` without side effects
+or raw-dataset ingestion during inspection. Persisted `config/resolved.yaml`
+SHALL be the authoritative portable worker config, accompanied by
+`config/composed.yaml`, `config/hashes/*.json`, optional `config/cli.txt`, and
+`manifest.json` (retiring `resolved.json` and `overrides.txt`).
 
 #### Scenario: Read-only config inspection
-- **WHEN** `sati inspect config experiment=manual` resolves a config
-- **THEN** it reports effective identities and paths without creating them
+- **WHEN** `sati inspect config [CONFIG]` resolves a config
+- **THEN** it reports command-scoped identities and paths without creating
+  directories
 
 #### Scenario: Inspection without the dataset
 - **WHEN** `sati inspect config` runs and the raw dataset is absent
-- **THEN** it still reports `config_hash`/`config_id` and active output paths and
-  marks dataset-derived identities as deferred
+- **THEN** it still reports `config_hash` / `config_id` and active output paths
+  while reporting dataset-derived identities as deferred
 
 ### Requirement: Config comparison
-`sati inspect config-compare` SHALL compare configs and group differences by
-contributing hash source plus `other`, keyed in the resolved config's own dotted
-namespace. Because hash sources share that namespace, a difference read by a
-behavioral hash SHALL appear under that hash's group only, and `other` SHALL be a
-true residual containing exactly the differences no behavioral hash reads.
+`sati inspect config-compare LEFT RIGHT [MORE...]` SHALL perform N-way
+comparison powered by `honbu.compare` across `--level literal|authored|behavioral|by_hash`,
+`--command`, `--config-dir`, and `--format text|json`, accepting run dirs,
+forgiving config names/paths, `@default`, `@packaged`, and `@packaged:<name>`.
+Pure hashes evaluate from config; input-reading hashes report honestly as
+opaque on authored inputs and compare on run dirs.
 
 #### Scenario: Path-only difference
-- **WHEN** configs differ only by hash-excluded portable paths
-- **THEN** the difference is under `other` and behavioral hashes remain equal
+- **WHEN** configs differ only by hash-excluded `PortablePath` fields
+- **THEN** the difference is residual (`other` / `literal`) and behavioral
+  hashes remain equal
 
 #### Scenario: Behavioral difference is not residual
 - **WHEN** configs differ in a field a behavioral hash reads
-- **THEN** the difference appears under that hash's group and not under `other`
+- **THEN** the difference is attributed to that hash at `by_hash` and is not
+  residual
 
 #### Scenario: Shared field
-- **WHEN** a difference is read by more than one hash source
-- **THEN** it appears under every group that reads it and not under `other`
+- **WHEN** a difference is read by more than one pure hash source
+- **THEN** it is attributed to every hash that reads it
+
+#### Scenario: Authored comparison with packaged designator
+- **WHEN** `sati inspect config-compare @packaged configs/experiment/v1/manual/baseline.yaml --level by_hash --command train`
+  runs
+- **THEN** pure hashes evaluate and compare while input-reading hashes are
+  reported as opaque
 
 ### Requirement: Current command surface
-The CLI SHALL expose `prepare`, `convert`, `train`, `eval`, `infer`, `export`,
-and `inspect config|config-compare|dataset|slices|results|model`.
+The CLI SHALL expose `init`, `prepare`, `convert`, `train`, `eval`, `infer`,
+`export`, and `inspect config|config-compare|config-drift|dataset|slices|results|checkpoint`
+via Typer backed by `honbu.cli.presets`.
 
 #### Scenario: Inspect help
 - **WHEN** `sati inspect` is invoked without a subcommand
-- **THEN** help lists all six inspection commands
+- **THEN** help lists all seven inspection commands including `config-drift`
+  and `checkpoint`
+
+### Requirement: Positional config resolution and exact config flag
+Config-consuming commands (`prepare`, `convert`, `train`, `inspect config`,
+`inspect config-drift`) SHALL parse trailing tokens via Honbu's
+`split_dash_rule` and accept an optional forgiving positional `[CONFIG]` or an
+exact `-c` / `--config <path>` option. Positional lookup SHALL deduplicate
+direct filesystem matches and the highest-precedence search-path match
+(`--config-dir` → `./configs/` → packaged defaults), refusing zero or multiple
+unique matches.
+
+#### Scenario: Forgiving positional matches shadowed config
+- **WHEN** `./configs/experiment/v1/manual/baseline.yaml` exists and the user
+  runs `sati train experiment/v1/manual/baseline training.epochs=5`
+- **THEN** that file is composed as a standalone root with search-path fallback
+  `[target.parent, *search_path]` and the override applies
+
+#### Scenario: Ambiguous positional refuses with candidates
+- **WHEN** both `./configA.yaml` and `./configs/configA.yaml` exist and the
+  user runs `sati train configA`
+- **THEN** the command refuses listing both paths and prompting `-c` / `--config`
+
+#### Scenario: Run directory passed positionally to train
+- **WHEN** an existing run directory is passed positionally to `sati train`
+- **THEN** the command refuses hinting `--resolved` for replay or
+  `--fork-from` for forking
+
+### Requirement: sati init config materialization
+`sati init` SHALL materialize packaged configuration files via
+`honbu.materialize` (excluding `AGENTS.md` and Python plumbing), supporting
+`minimal` (default: `config.yaml` closure plus verbatim `rendering/style.toml`),
+`--all`, `--from <file>` transitive closure pulling, `--clobber`, and
+`--dry-run`.
+
+#### Scenario: Fresh project default minimal scope
+- **WHEN** `sati init` runs in an empty directory
+- **THEN** the `minimal` YAML closure anchored by `config.yaml` and
+  `./configs/rendering/style.toml` are created under `./configs`
+
+#### Scenario: Transitive pull from edited local config
+- **WHEN** a user edits a materialized config to reference an unmaterialized
+  packaged group and runs `sati init --from configs/config.yaml`
+- **THEN** existing materialized files are skipped, local-only files stay
+  untouched, and only the newly referenced packaged YAML(s) are copied
+
+### Requirement: sati inspect config-drift
+`sati inspect config-drift [CONFIG] [--scope ...] [--config-dir ...] [--format text|json]`
+SHALL audit a local `./configs` tree against packaged defaults by reporting
+file-level drift (`modified`, `local_only`, `packaged_only`, `unchanged`,
+including `rendering/style.toml`, optionally filtered by `--scope`) alongside
+the composed semantic diff for `config.yaml` or `[CONFIG]`.
+
+#### Scenario: Style or YAML drift detected
+- **WHEN** a user edits `./configs/rendering/style.toml` or
+  `./configs/slicing/default.yaml` and runs `sati inspect config-drift`
+- **THEN** the edited files appear under `modified` and any composed YAML
+  differences appear in the semantic diff
+
+### Requirement: Unified refusal handling and exit code
+All CLI commands SHALL translate `SatiError(HonbuError)` and Honbu refusal
+errors through `honbu.cli.exit_on_refusal` exiting with code `1`, preserving
+tracebacks on unexpected defects and emitting structured JSON errors when
+`--format json` is active.
+
+#### Scenario: Refusal exits cleanly with code 1
+- **WHEN** a command encounters a `SatiError` or Honbu `RefusalError`
+- **THEN** it prints a concise refusal message (or JSON error under
+  `--format json`) and exits with code `1` without a traceback

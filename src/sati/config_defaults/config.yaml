@@ -12,3 +12,10 @@ defaults:
 
 experiment:
   name: starter
+
+data:
+  source:
+    uri: ./datasets/starter/annotations.json
+
+model:
+  num_classes: 1

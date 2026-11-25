@@ -1,13 +1,19 @@
-"""Portable checkpoint and collision-safe lifecycle integration contracts."""
+"""Portable checkpoint and Honbu collision-safe/resume lifecycle integration contracts."""
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
 
 import numpy as np
 import pytest
+import yaml
+from honbu import RefusalError
+from honbu.core.targets import prepare_target, validate_destructive_target
+from honbu.flow import Manifest, open_run
 
+from sati.backends import BackendTrainingArtifacts
 from sati.checkpoints import (
     build_inference_contract,
     extract_inference_contract,
@@ -16,24 +22,32 @@ from sati.checkpoints import (
     write_checkpoint_metadata,
 )
 from sati.config_loader import resolve_configuration
-from sati.hashing import checkpoint_hash
-from sati.lifecycle import (
-    LifecycleError,
-    RunLifecycle,
-    prepare_target,
-    validate_destructive_target,
-    write_config_bundle,
+from sati.hashing import (
+    checkpoint_hash,
+    class_mapping_hash,
+    class_mapping_hash_full_source,
+    preprocessing_hash,
 )
-from sati.train import TrainRefusedError, canonical_last_checkpoint
+from sati.manifests import (
+    SCHEMA_VERSION,
+    HashWithSource,
+    ManifestMetadata,
+    write_metadata_sidecar,
+)
+from sati.project import SATI_PROJECT
+from sati.train import TrainRefusedError, canonical_last_checkpoint, execute_train_run
 
 
-def _resolution(tmp_path, *, command="train"):
+def _resolution(tmp_path, *, command="train", extra=()):
     return resolve_configuration(
         [
             "data.source.uri=unused.json",
             f"data.prepared.uri={tmp_path}/prepared",
             "model.num_classes=2",
-            f"training_outputs.dir={tmp_path}/run",
+            f"output_root={tmp_path}",
+            "training_outputs.dir=run",
+            "training_outputs.dir_template=null",
+            *extra,
         ],
         command=command,
         base_dir=tmp_path,
@@ -42,8 +56,8 @@ def _resolution(tmp_path, *, command="train"):
 
 def test_checkpoint_contract_embed_hash_name_and_torch_free_metadata(tmp_path):
     torch = pytest.importorskip("torch")
-    resolution = _resolution(tmp_path)
-    cfg = resolution.config
+    _, res, _ = _resolution(tmp_path)
+    cfg = res.config
     source = tmp_path / "native.pt"
     torch.save({"model": {"weight": torch.tensor([1.0])}}, source)
     contract = build_inference_contract(cfg, class_mapping={0: "ring", 1: "spiral"})
@@ -64,59 +78,159 @@ def test_checkpoint_contract_embed_hash_name_and_torch_free_metadata(tmp_path):
     assert read_checkpoint_metadata(metadata)["checkpoints"]["best"]["checkpoint_hash"] == digest
 
 
-def test_collision_clobber_and_failed_manifest(tmp_path):
-    with pytest.raises(LifecycleError, match="unsafe"):
-        validate_destructive_target(tmp_path, cwd=tmp_path)
+def test_collision_clobber_and_failed_manifest_via_honbu(tmp_path):
+    with pytest.raises(RefusalError, match="containment root"):
+        validate_destructive_target(tmp_path, containment_root=tmp_path)
+    with pytest.raises(RefusalError, match="outside its containment root"):
+        validate_destructive_target(tmp_path / "outside", containment_root=tmp_path / "runs")
+
     target = tmp_path / "runs" / "one"
     target.mkdir(parents=True)
     (target / "existing").write_text("x")
-    with pytest.raises(LifecycleError, match="not empty"):
-        prepare_target(target)
-    prepare_target(target, clobber=True)
+    with pytest.raises(RefusalError, match="not empty"):
+        prepare_target(target, containment_root=tmp_path / "runs")
+    prepare_target(target, containment_root=tmp_path / "runs", clobber=True)
     assert list(target.iterdir()) == []
 
-    resolution = _resolution(tmp_path)
-    root = prepare_target(tmp_path / "run")
-    write_config_bundle(root, resolution, argv=["sati", "train"])
-    lifecycle = RunLifecycle(root)
-    lifecycle.start(resolution.config)
-    lifecycle.fail(RuntimeError("boom"))
-    manifest = json.loads((root / "run_manifest.json").read_text())
-    assert manifest["status"] == "failed"
-    assert manifest["failure"] == {"type": "RuntimeError", "message": "boom"}
+    loaded, res, _ = _resolution(tmp_path)
+    with pytest.raises(RuntimeError, match="boom"):
+        with open_run(res, composed=loaded.composed, project=SATI_PROJECT, argv_text="train"):
+            raise RuntimeError("boom")
+
+    root = tmp_path / "run"
+    manifest = Manifest.load(root)
+    assert manifest.state == "failed"
+    assert manifest.data["failure"] == {"kind": "RuntimeError", "message": "boom"}
     assert (root / "config" / "resolved.yaml").is_file()
+    assert (root / "config" / "cli.txt").is_file()
+    assert not (root / "run_manifest.json").exists()
 
 
-def test_resume_refuses_completed_lifecycle(tmp_path):
-    resolution = _resolution(tmp_path)
-    root = prepare_target(tmp_path / "run")
-    write_config_bundle(root, resolution, argv=["sati", "train"])
-    lifecycle = RunLifecycle(root)
-    lifecycle.start(resolution.config)
-    lifecycle.complete()
-    with pytest.raises(LifecycleError, match="cannot resume"):
-        RunLifecycle(root).resume(resolution.config)
+def test_resume_refuses_completed_and_config_drift_and_continues_failed_run(tmp_path, monkeypatch):
+    # Prepare a fake prepared tree
+    prepared = tmp_path / "prepared"
+    yolo = prepared / "yolo"
+    yolo.mkdir(parents=True)
+    _, probe_res, _ = _resolution(tmp_path)
+    (yolo / "data.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "path": str(yolo),
+                "train": "images/training",
+                "val": "images/validation",
+                "names": {0: "ring", 1: "spiral"},
+                "sati_dataset_hash": "sha256:" + "d" * 64,
+                "sati_prepared_dataset_hash": "sha256:" + "p" * 64,
+                "sati_preprocessing_hash": preprocessing_hash(probe_res.config.slicing),
+            }
+        )
+    )
+    write_metadata_sidecar(
+        ManifestMetadata(
+            schema_version=SCHEMA_VERSION,
+            class_mapping={"0": "ring", "1": "spiral"},
+            hashes={
+                "class_mapping_hash": HashWithSource(
+                    value=class_mapping_hash({0: "ring", 1: "spiral"}),
+                    source=class_mapping_hash_full_source({0: "ring", 1: "spiral"}),
+                ),
+                "dataset_hash": HashWithSource(value="sha256:" + "d" * 64, source={"version": "3"}),
+                "prepared_dataset_hash": HashWithSource(
+                    value="sha256:" + "p" * 64, source={"version": "2"}
+                ),
+            },
+        ),
+        prepared / "manifests",
+    )
 
+    loaded, res, _ = _resolution(tmp_path)
 
-def test_resume_refuses_mismatched_resolved_configuration(tmp_path):
-    resolution = _resolution(tmp_path)
-    root = prepare_target(tmp_path / "run")
-    write_config_bundle(root, resolution, argv=["sati", "train"])
-    RunLifecycle(root).start(resolution.config)
-    changed = resolution.config.model_copy(deep=True)
-    changed.runtime.config_hash = "sha256:" + "0" * 64
-    with pytest.raises(LifecycleError, match="config_hash"):
-        RunLifecycle(root).resume(changed)
+    def fake_finalize(source, *, role, output_dir, contract):
+        output_dir.mkdir(parents=True, exist_ok=True)
+        digest = "sha256:" + (role[0] * 64)
+        destination = output_dir / f"{role}.{digest[-6:]}.pt"
+        shutil.copy2(source, destination)
+        return destination, digest
+
+    monkeypatch.setattr("sati.train.finalize_checkpoint", fake_finalize)
+
+    # First attempt: fail inside metrics step after fit completed
+    class SucceedFitBackend:
+        def __init__(self):
+            self.train_calls = 0
+
+        def train(self, data_yaml, cfg, *, resume_from=None):
+            self.train_calls += 1
+            root = cfg.training_outputs.backend.dir / "ultralytics"
+            weights = root / "weights"
+            weights.mkdir(parents=True, exist_ok=True)
+            best, last = weights / "best.pt", weights / "last.pt"
+            best.write_bytes(b"best")
+            last.write_bytes(b"last")
+            (root / "results.csv").write_text("epoch,metrics/mAP50(B)\n0,0.5\n")
+            return BackendTrainingArtifacts(root=root, best=best, last=last)
+
+    backend = SucceedFitBackend()
+    monkeypatch.setattr(
+        "sati.train.normalize_epoch_metrics",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("metrics crash")),
+    )
+    with pytest.raises(RuntimeError, match="metrics crash"):
+        with open_run(res, composed=loaded.composed, project=SATI_PROJECT, argv_text="train") as run:
+            execute_train_run(run, backend=backend)
+
+    run_dir = tmp_path / "run"
+    assert Manifest.load(run_dir).state == "failed"
+    assert backend.train_calls == 1
+
+    # Config drift on resume is refused
+    _, drifted_res, _ = _resolution(tmp_path, extra=["training.epochs=999"])
+    with pytest.raises(RefusalError, match="config_hash"):
+        with open_run(
+            drifted_res,
+            composed=loaded.composed,
+            project=SATI_PROJECT,
+            resume=True,
+        ):
+            pass
+
+    # Resuming with original config skips satisfied `gate` and `fit`, completes `metrics` + `figures`
+    from sati import train as train_mod
+
+    monkeypatch.undo()
+    monkeypatch.setattr("sati.train.finalize_checkpoint", fake_finalize)
+    replayed_loaded, replayed_res, _ = resolve_configuration(
+        command="train", resolved=run_dir, base_dir=tmp_path
+    )
+    with open_run(
+        replayed_res,
+        composed=replayed_loaded.composed,
+        project=SATI_PROJECT,
+        resume=True,
+    ) as run:
+        ckpt, _ = train_mod.execute_train_run(run, backend=backend)
+    assert backend.train_calls == 1  # `fit` was skipped!
+    assert ckpt.is_file()
+    assert Manifest.load(run_dir).state == "completed"
+
+    # Resuming a completed run is refused
+    with pytest.raises(RefusalError, match="cannot resume a completed run"):
+        with open_run(
+            replayed_res,
+            composed=replayed_loaded.composed,
+            project=SATI_PROJECT,
+            resume=True,
+        ):
+            pass
 
 
 def test_resume_requires_existing_canonical_last_checkpoint(tmp_path):
-    cfg = _resolution(tmp_path).config
+    _, res, _ = _resolution(tmp_path)
+    cfg = res.config
     checkpoint_dir = cfg.training_outputs.checkpoints.dir
     checkpoint_dir.mkdir(parents=True)
     metadata = checkpoint_dir / "checkpoint_metadata.json"
-    metadata.write_text(
-        json.dumps({"checkpoints": {"last": {"path": "last.abc123.pt"}}})
-    )
+    metadata.write_text(json.dumps({"checkpoints": {"last": {"path": "last.abc123.pt"}}}))
     with pytest.raises(TrainRefusedError, match="missing"):
         canonical_last_checkpoint(cfg)
     checkpoint = checkpoint_dir / "last.abc123.pt"
@@ -131,13 +245,15 @@ def test_resume_requires_existing_canonical_last_checkpoint(tmp_path):
 def test_real_ultralytics_finalized_checkpoint_round_trip(tmp_path):
     from ultralytics import YOLO
 
-    resolution = resolve_configuration(
+    _, res, _ = resolve_configuration(
         [
             "data.source.uri=unused.json",
             "data.prepared.uri=unused-prepared",
             "model.num_classes=80",
             "model.imgsz=640",
-            f"training_outputs.dir={tmp_path}/run",
+            f"output_root={tmp_path}",
+            "training_outputs.dir=run",
+            "training_outputs.dir_template=null",
         ],
         command="train",
         base_dir=tmp_path,
@@ -145,7 +261,7 @@ def test_real_ultralytics_finalized_checkpoint_round_trip(tmp_path):
     model = YOLO("yolo26n.pt")
     source = __import__("pathlib").Path(model.ckpt_path)
     contract = build_inference_contract(
-        resolution.config,
+        res.config,
         class_mapping={index: str(index) for index in range(80)},
     )
     artifact, digest = finalize_checkpoint(

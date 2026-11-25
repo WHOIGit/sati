@@ -1,37 +1,25 @@
-"""Public compose → validate → resolve API."""
+"""Thin Honbu configuration composition & pre-resolve API."""
 
-from sati.config_loader.compositor import (
-    ComposedConfig,
-    ConfigCompositionError,
-    compose_config,
-    default_config_dirs,
-    load_resolved,
-    packaged_defaults_dir,
-)
 from sati.config_loader.conductor import (
-    ConfigResolution,
+    PREPARED_REQUIRED_FILES,
+    PreparedIdentity,
+    check_authored_invariants,
     compose_and_resolve,
+    packaged_defaults_dir,
+    pre_resolve_prepared_identity,
+    prepared_product_reusable,
     resolve_configuration,
-)
-from sati.config_loader.resolver import (
-    ResolutionResult,
-    render_template,
-    resolve_config,
-    validate_resolved_config,
+    resolve_sati_config,
 )
 
 __all__ = [
-    "ComposedConfig",
-    "ConfigCompositionError",
-    "ConfigResolution",
-    "ResolutionResult",
+    "PREPARED_REQUIRED_FILES",
+    "PreparedIdentity",
+    "check_authored_invariants",
     "compose_and_resolve",
-    "compose_config",
-    "default_config_dirs",
-    "load_resolved",
     "packaged_defaults_dir",
-    "render_template",
-    "resolve_config",
+    "pre_resolve_prepared_identity",
+    "prepared_product_reusable",
     "resolve_configuration",
-    "validate_resolved_config",
+    "resolve_sati_config",
 ]

@@ -1,6 +1,6 @@
 source:
   format: yolo
-  uri: ???
+  uri: null
   split_file: null
   image_root: null
   dataset_id: null

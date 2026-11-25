@@ -576,7 +576,7 @@ def test_prefer_whole_boxes_applies_across_levels():
     assert det.score == 0.95
 
 
-def test_prefer_whole_boxes_hash_only_when_on():
+def test_prefer_whole_boxes_hashes_unconditionally():
     base = RecombinationConfig()
     off = base.model_copy(update={"prefer_whole_boxes": False})
     on = base.model_copy(update={"prefer_whole_boxes": True})

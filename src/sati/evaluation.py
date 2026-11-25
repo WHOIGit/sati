@@ -244,6 +244,7 @@ def execute_eval(
     divergence = warn_on_pyramid_divergence(cfg, contract)
     hashes = run_hashes_for(
         cfg,
+        command="eval",
         checkpoint=checkpoint,
         dataset_hash_value=prepared_meta.hashes["dataset_hash"].value,
         prepared_dataset_hash_value=prepared_meta.hashes["prepared_dataset_hash"].value,
@@ -280,6 +281,7 @@ def execute_eval(
         class_mapping=prepared_meta.class_mapping,
         checkpoint=checkpoint,
         directory=cfg.eval_outputs.results.dir,
+        command="eval",
         trained_preprocessing=trained,
         extra_hashes={
             "dataset_hash": HashWithSource(

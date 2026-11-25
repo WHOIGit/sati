@@ -4,20 +4,21 @@ task:
 
 runtime:
   seed: 0
-  run_id: "{coolname:noseed}"
+  run_id: "{:coolname}"
 
 results:
   cache_slice_predictions: false
 
 output_root: ./runs
+prepared_cache_root: ./.cache/prepared_datasets
 
 prepare_outputs:
   dir: null
-  dir_template: "./.cache/prepared_datasets/{data.prepared.prepared_dataset_id}"
+  dir_template: "{data.prepared.prepared_dataset_id}"
 
 training_outputs:
   dir: null
-  dir_template: "{experiment.name}/{timestamp}_{runtime.run_id}"
+  dir_template: "{experiment.name}/{:timestamp}_{runtime.run_id}"
   checkpoints: {enabled: true, dir: checkpoints}
   metrics: {enabled: true, dir: metrics}
   figures: {enabled: true, dir: figures}
@@ -25,18 +26,20 @@ training_outputs:
 
 eval_outputs:
   dir: null
-  dir_template: "{experiment.name}/{timestamp}_{runtime.run_id}_eval"
+  dir_template: "{experiment.name}/{:timestamp}_{runtime.run_id}_eval"
   results: {enabled: true, dir: results}
   metrics: {enabled: true, dir: metrics}
   figures: {enabled: false, dir: figures}
+  artifacts: {enabled: false, dir: artifacts}
 
 infer_outputs:
   dir: null
-  dir_template: "{experiment.name}/{timestamp}_{runtime.run_id}_infer"
+  dir_template: "{experiment.name}/{:timestamp}_{runtime.run_id}_infer"
   results: {enabled: true, dir: results}
   figures: {enabled: false, dir: figures}
+  artifacts: {enabled: true, dir: artifacts}
 
 export_outputs:
   dir: null
-  dir_template: "{source_run_dir}/exports/{timestamp}_{runtime.run_id}"
+  dir_template: "{experiment.name}/{:timestamp}_{runtime.run_id}_export"
   models: {enabled: true, dir: models}

@@ -75,4 +75,4 @@ recombination:
 # against -- the whole point of turning it on inside a controlled A/B.
 rendering:
   enabled: true
-  style_config: src/sati/config_defaults/rendering/style-example.toml
+  style_config: src/sati/config_defaults/rendering/style.toml

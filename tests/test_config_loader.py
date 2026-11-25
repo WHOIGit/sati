@@ -1,29 +1,41 @@
-"""Golden config composition, schema, resolution, and replay contracts."""
+"""Golden config composition, schema, resolution, ProjectSpec, and replay contracts."""
 
 from __future__ import annotations
 
-import json
 import shutil
 from pathlib import Path
 
 import pytest
 import yaml
+from honbu import (
+    RefusalError,
+    unmarked_path_fields,
+    validate_identity_fields,
+    validate_root_contract,
+)
+from honbu.cli import resolve_positional_config
+from honbu.flow import open_run
 from pydantic import ValidationError
 
 from sati.config_loader import (
-    ConfigCompositionError,
     compose_and_resolve,
     packaged_defaults_dir,
     resolve_configuration,
 )
-from sati.config_schemas import RootConfig, bare_path_fields
+from sati.config_schemas import RootConfig
 from sati.hashing import (
     model_config_hash,
     preprocessing_hash,
     recombination_hash,
     target_schema_hash,
 )
-from sati.lifecycle import prepare_target, write_config_bundle
+from sati.project import (
+    AUGMENT_COMMAND_REGISTRY,
+    COMMAND_REGISTRY,
+    HASH_REGISTRY,
+    MATERIALIZATION_SCOPES,
+    SATI_PROJECT,
+)
 
 REQUIRED = [
     "data.source.uri=datasets/demo/annotations.json",
@@ -39,17 +51,40 @@ def _resolve(overrides=(), **kwargs):
     )
 
 
+def test_project_spec_and_honbu_contracts_validate():
+    validate_root_contract(RootConfig)
+    validate_identity_fields(RootConfig, HASH_REGISTRY)
+    assert unmarked_path_fields(RootConfig) == ()
+    assert SATI_PROJECT.root_type is RootConfig
+    assert SATI_PROJECT.write_cli_txt is True
+    assert set(COMMAND_REGISTRY.names) == {
+        "prepare",
+        "convert",
+        "train",
+        "eval",
+        "infer",
+        "export",
+    }
+    assert set(AUGMENT_COMMAND_REGISTRY.names) == {"eval", "infer", "export"}
+    assert set(MATERIALIZATION_SCOPES) == {"minimal", "all"}
+
+
 def test_packaged_defaults_dir_is_real():
     assert (packaged_defaults_dir() / "config.yaml").is_file()
+    assert (packaged_defaults_dir() / "rendering" / "style.toml").is_file()
+    assert not (packaged_defaults_dir() / "experiment" / "example.yaml").exists()
 
 
-def test_defaults_compose_and_validate(tmp_path):
-    cfg = _resolve(base_dir=tmp_path)
+def test_bare_packaged_defaults_compose_and_validate_without_overrides(tmp_path):
+    cfg = compose_and_resolve(command="infer", base_dir=tmp_path)
     assert cfg.experiment.name == "starter"
     assert cfg.data.source.format == "coco"
-    assert cfg.runtime.command == "infer"
+    assert cfg.model.num_classes == 1
+    assert cfg.model.imgsz == cfg.slicing.nominal_slice_size
     assert cfg.runtime.config_id
-    assert cfg.runtime.run_id != "{coolname:noseed}"
+    assert cfg.runtime.config_hash
+    assert cfg.runtime.run_id != "{:coolname}"
+    assert cfg.prepared_cache_root == (tmp_path / ".cache/prepared_datasets").resolve()
 
 
 def test_strict_schema_rejects_legacy_and_deferred_keys(tmp_path):
@@ -60,6 +95,10 @@ def test_strict_schema_rejects_legacy_and_deferred_keys(tmp_path):
     base.pop("output")
     base["sweeps"] = {}
     with pytest.raises(ValidationError, match="sweeps"):
+        RootConfig.model_validate(base)
+    base.pop("sweeps")
+    base["runtime"]["command"] = "train"
+    with pytest.raises(ValidationError, match="command"):
         RootConfig.model_validate(base)
 
 
@@ -90,7 +129,15 @@ def test_structured_model_weight_invariants(tmp_path):
         ],
         base_dir=tmp_path,
     )
-    assert cfg.model.weights.uri == str(checkpoint)
+    assert cfg.model.weights.uri == checkpoint.resolve()
+    assert cfg.model.weights.library_name is None
+
+    lib_cfg = _resolve(base_dir=tmp_path)
+    assert lib_cfg.model.weights.source == "library"
+    assert lib_cfg.model.weights.uri == "yolo26n.pt"
+    assert isinstance(lib_cfg.model.weights.uri, str)
+    assert lib_cfg.model.weights.library_name == "yolo26n.pt"
+
     with pytest.raises(ValidationError, match="required"):
         _resolve(
             ["model.weights.source=checkpoint", "model.weights.uri=null"],
@@ -103,40 +150,54 @@ def test_structured_model_weight_invariants(tmp_path):
         )
 
 
-def test_resolved_yaml_is_authoritative_exact_replay(tmp_path):
-    resolution = resolve_configuration(
-        [*REQUIRED, f"infer_outputs.dir={tmp_path}/run"],
+def test_resolved_yaml_is_authoritative_replay_via_honbu(tmp_path):
+    loaded, res, _ = resolve_configuration(
+        [
+            *REQUIRED,
+            f"output_root={tmp_path}",
+            "infer_outputs.dir=run",
+            "infer_outputs.dir_template=null",
+        ],
         command="infer",
         base_dir=tmp_path,
     )
-    root = prepare_target(tmp_path / "run")
-    resolved_path = write_config_bundle(root, resolution, argv=["sati", "infer"])
+    with open_run(
+        res,
+        composed=loaded.composed,
+        project=SATI_PROJECT,
+        argv_text="infer",
+    ):
+        pass
+    root = tmp_path / "run"
+    resolved_path = root / "config" / "resolved.yaml"
+    assert resolved_path.is_file()
+    assert (root / "config" / "composed.yaml").is_file()
+    assert (root / "config" / "cli.txt").is_file()
+    assert (root / "manifest.json").is_file()
+    assert not (root / "config" / "resolved.json").exists()
+    assert not (root / "config" / "overrides.txt").exists()
     before = resolved_path.read_bytes()
+
     again = compose_and_resolve(
         command="infer",
-        resolved_config=resolved_path,
+        resolved=root,
         base_dir=tmp_path,
     )
-    assert again == resolution.config
+    assert again.runtime.config_hash == res.config.runtime.config_hash
+    assert again.runtime.run_id == res.config.runtime.run_id
     assert resolved_path.read_bytes() == before
-    resolved_json = json.loads((root / "config" / "resolved.json").read_text())
-    assert resolved_json == yaml.safe_load(resolved_path.read_text())
-    with pytest.raises(ConfigCompositionError, match="exact replay"):
-        compose_and_resolve(
-            ["results.cache_slice_predictions=true"],
-            command="infer",
-            resolved_config=resolved_path,
-        )
+    assert yaml.safe_load(resolved_path.read_text())["infer_outputs"]["dir"] == "run"
 
 
 def test_root_sources_are_exclusive(tmp_path):
     authored = tmp_path / "root.yaml"
     authored.write_text((packaged_defaults_dir() / "config.yaml").read_text())
-    with pytest.raises(ConfigCompositionError, match="mutually exclusive"):
-        compose_and_resolve(
-            ["experiment=example", *REQUIRED],
+    with pytest.raises(RefusalError, match="mutually exclusive"):
+        resolve_configuration(
+            REQUIRED,
             command="infer",
             config_file=authored,
+            resolved=tmp_path,
         )
 
 
@@ -182,9 +243,7 @@ def test_local_configs_shadow_packaged_fragment(tmp_path, monkeypatch):
     assert cfg.recombination.within_level_threshold == 0.8
 
 
-def test_packaged_and_local_experiment_roots(tmp_path, monkeypatch):
-    packaged = _resolve(["experiment=example"], base_dir=tmp_path)
-    assert packaged.experiment.name == "example"
+def test_positional_config_lookup_resolves_shadowed_and_refuses_ambiguity(tmp_path, monkeypatch):
     exp = tmp_path / "configs" / "experiment"
     exp.mkdir(parents=True)
     (exp / "mine.yaml").write_text(
@@ -198,17 +257,22 @@ def test_packaged_and_local_experiment_roots(tmp_path, monkeypatch):
         "  - /training: default\n"
         "  - _self_\n"
         "experiment: {name: mine}\n"
+        "data: {source: {uri: ./d.json}}\n"
+        "model: {num_classes: 2}\n"
         "slicing: {nominal_slice_size: 768}\n"
     )
     monkeypatch.chdir(tmp_path)
-    local = _resolve(["experiment=mine"], base_dir=tmp_path)
+    located = resolve_positional_config("experiment/mine", project=SATI_PROJECT, cwd=tmp_path)
+    assert located == (exp / "mine.yaml").resolve()
+    local = compose_and_resolve(command="infer", config_file=located, base_dir=tmp_path)
     assert local.experiment.name == "mine"
     assert local.slicing.nominal_slice_size == 768
 
-
-def test_experiment_selector_rejects_yaml_path(tmp_path):
-    with pytest.raises(ConfigCompositionError, match="use experiment=example"):
-        _resolve(["experiment=configs/experiment/example.yaml"], base_dir=tmp_path)
+    # Ambiguous direct + search-path match refuses listing both candidates
+    (tmp_path / "dup.yaml").write_text("experiment: {name: a}\n")
+    (tmp_path / "configs" / "dup.yaml").write_text("experiment: {name: b}\n")
+    with pytest.raises(RefusalError, match="ambiguous"):
+        resolve_positional_config("dup", project=SATI_PROJECT, cwd=tmp_path)
 
 
 def test_image_root_is_coco_only(tmp_path):
@@ -218,7 +282,7 @@ def test_image_root_is_coco_only(tmp_path):
             [
                 "data=yolo",
                 "data.source.uri=x",
-                "+data.source.image_root=imgs",
+                "data.source.image_root=imgs",
             ],
             base_dir=tmp_path,
         )
@@ -252,13 +316,14 @@ def test_reused_prepared_product_derives_prepared_dataset_id(tmp_path):
             "data.source.uri=unused.json",
             "model.num_classes=1",
             f"data.prepared.uri={prepared}",
-            f"training_outputs.dir={tmp_path}/run",
+            f"output_root={tmp_path}",
+            "training_outputs.dir=run",
+            "training_outputs.dir_template=null",
         ],
         command="train",
         base_dir=tmp_path,
     )
     assert cfg.data.prepared.prepared_dataset_hash == prepared_hash
-    # Regression: the reuse path copied the hashes but left the ID null.
     assert cfg.data.prepared.prepared_dataset_id == prepared_dataset_id(prepared_hash)
 
 
@@ -266,33 +331,33 @@ def test_inspection_resolution_is_dataset_free(tmp_path):
     args = [
         "data.source.uri=/does/not/exist.json",
         "model.num_classes=1",
-        f"training_outputs.dir={tmp_path}/run",
+        f"output_root={tmp_path}",
+        "training_outputs.dir=run",
+        "training_outputs.dir_template=null",
     ]
     # Full resolution ingests the raw dataset and fails when it is absent.
     with pytest.raises(Exception):
         resolve_configuration(args, command="train", base_dir=tmp_path)
-    # Inspection resolution must succeed without the dataset: identities and the
+    # Inspection resolution succeeds without the dataset: identities and the
     # active output resolve; dataset-derived identities stay deferred (None).
-    cfg = resolve_configuration(
+    _, res, _ = resolve_configuration(
         args, command="train", base_dir=tmp_path, for_inspection=True
-    ).config
+    )
+    cfg = res.config
     assert cfg.runtime.config_hash is not None
     assert cfg.runtime.config_id is not None
     assert cfg.training_outputs.dir is not None
     assert cfg.data.prepared.dataset_hash is None
     assert cfg.data.prepared.prepared_dataset_id is None
+    assert "dataset_hash" in res.deferred
+    assert "prepared_dataset_hash" in res.deferred
 
 
-def test_no_bare_path_fields():
-    assert bare_path_fields(RootConfig) == []
+def test_no_unmarked_path_fields():
+    assert unmarked_path_fields(RootConfig) == ()
 
 
 def test_renamed_recombination_thresholds_reject_old_names(tmp_path):
-    """The IoU-baked names are gone with no alias (D4).
-
-    Renaming rather than aliasing is only safe because ``extra="forbid"`` turns a
-    stale authored config into an immediate error instead of a silent default.
-    """
     with pytest.raises(Exception):
         _resolve(["recombination.within_level_iou=0.5"], base_dir=tmp_path)
     with pytest.raises(Exception):
@@ -300,7 +365,6 @@ def test_renamed_recombination_thresholds_reject_old_names(tmp_path):
 
 
 def test_recombination_defaults_are_match_first(tmp_path):
-    """Packaged defaults: IoS 0.8 class-agnostic, suppression (D12, D16)."""
     cfg = _resolve(base_dir=tmp_path)
     rec = cfg.recombination
     assert rec.method == "nms"
@@ -324,12 +388,13 @@ _ARMS = {
 
 
 def _arm(name):
-    return resolve_configuration(
+    _, res, _ = resolve_configuration(
         command="infer",
         config_file=_REPO_ROOT / _ARMS[name],
         base_dir=_REPO_ROOT,
         for_inspection=True,
-    ).config
+    )
+    return res.config
 
 
 def _compat(cfg):
@@ -341,11 +406,6 @@ def _compat(cfg):
 
 
 def test_combo1b_pair_is_a_controlled_merge_ablation():
-    """combo1b/default -> combo1b/greedy_nmm changes the merge method only (D15).
-
-    This is the pair a metric difference can actually be attributed to
-    recombination, so every compatibility identity must be equal across it.
-    """
     default, greedy = _arm("combo1b"), _arm("combo1b_nmm")
 
     assert _compat(default) == _compat(greedy)
@@ -360,25 +420,14 @@ def test_combo1b_pair_is_a_controlled_merge_ablation():
 
 
 def test_combo1_is_deliberately_not_compatible_with_combo1b():
-    """combo1 is no longer a controlled reference for the combo1b arms.
-
-    combo1b moved to yolo26m at start_scale 0.4, so model and preprocessing
-    identities both diverge and a combo1 -> combo1b metric difference cannot be
-    attributed to recombination. Asserted rather than merely tolerated: if the
-    arms are ever brought back into line, this fails and says so, and the
-    three-way controlled claim can be restored along with the config headers.
-    """
     combo1, combo1b = _arm("combo1"), _arm("combo1b")
 
     assert model_config_hash(combo1.model) != model_config_hash(combo1b.model)
     assert preprocessing_hash(combo1.slicing) != preprocessing_hash(combo1b.slicing)
-    # the divergence is confined to model + preprocessing: task and data are shared,
-    # so combo1 stays a legitimate reference for anything those two do not gate
     assert target_schema_hash(combo1) == target_schema_hash(combo1b)
 
 
 def test_all_arms_share_dataset_and_move_recombination_identity():
-    """What still holds across all three: same raw data, three distinct recipes."""
     arms = {name: _arm(name) for name in _ARMS}
 
     assert len({(c.data.source.uri, c.data.source.split_file) for c in arms.values()}) == 1
@@ -390,7 +439,6 @@ def test_all_arms_share_dataset_and_move_recombination_identity():
         }
         assert len(set(digests.values())) == 3, (scope, digests)
 
-    # the greedy arm differs from combo1b in `method` and nothing else
     base, nmm = arms["combo1b"].recombination, arms["combo1b_nmm"].recombination
     assert base.method == "nms" and nmm.method == "greedy_nmm"
     assert base.model_dump(exclude={"method"}) == nmm.model_dump(exclude={"method"})

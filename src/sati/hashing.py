@@ -1,39 +1,45 @@
-"""Versioned canonical identity and compatibility hashes for SATI.
+"""Versioned canonical identity and compatibility hashes declared via Honbu.
 
-Mechanically aligned with the sibling ``image-classifier-dojo`` project
-(``align-dojo-hash-mechanics``): sources project in the config's own bare key
-namespace, carry a ``version`` field (no inline recipe string; ``config_hash``
-carries no version token), and serialize through the shared ``_canonicalize`` +
-``json.dumps`` canonical-JSON path. Portable-path and generated-identity
-exclusion is type-driven via ``SatiPathMarker`` / ``HashDerivedMarker``.
+All hash sources serialize through Honbu's frozen canonical JSON encoder
+(``sha256:`` prefix) and rely on Honbu field markers (``PortablePath``,
+``DIRECTIVE``, ``DERIVED``, ``TEMPLATED``) for structural exclusion.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
-import math
-import random
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
-import coolname
+from honbu import (
+    ByteHash,
+    FannedHash,
+    FieldHash,
+    HashRegistry,
+    SourceHash,
+    project_fields,
+)
+from honbu.core.canonical import (
+    canonical_bytes,
+    canonical_text,
+    file_digest,
+    hash_source as honbu_hash_source,
+    sha256_bytes,
+)
+from honbu.core.identifiers import deterministic_id, fresh_seed
 
 from sati.config_schemas import (
     AutoLevelPolicyConfig,
     CommandName,
-    HashDerivedMarker,
     ModelConfig,
     RecombinationConfig,
     RootConfig,
-    SatiPathMarker,
     SlicingConfig,
     StartThenGeometricLevelPolicyConfig,
-    annotated_field_paths,
 )
 from sati.tiling import MERGE_STRATEGY_VERSIONS, merge_strategy
 
-# Source versions (dojo-style `version` field). Bumped on the mechanics change.
+# Source versions (`version` field inside each non-config hash source).
 # `config_hash` intentionally carries no version token (its identity is content).
 DATASET_HASH_VERSION = "3"
 PREPARED_DATASET_HASH_VERSION = "2"
@@ -41,55 +47,29 @@ TARGET_SCHEMA_HASH_VERSION = "2"
 CLASS_MAPPING_HASH_VERSION = "2"
 MODEL_CONFIG_HASH_VERSION = "3"
 PREPROCESSING_HASH_VERSION = "4"
-RECOMBINATION_HASH_VERSION = "4"
+# Bumped to "5": prefer_whole_boxes and drop_tile_edge_boxes are now hashed
+# unconditionally rather than omitted when False.
+RECOMBINATION_HASH_VERSION = "5"
 CHECKPOINT_HASH_VERSION = "1"
 MODEL_HASH_VERSION = "1"
 STRETCH_POLICY = "stretch-to-nominal-sharp-source/v2"
 
 
-def _canonicalize(value: Any) -> Any:
-    """Normalize a value for canonical JSON, matching the sibling project."""
-    if isinstance(value, dict):
-        if not all(isinstance(key, str) for key in value):
-            raise TypeError("canonical_json requires string dict keys")
-        return {key: _canonicalize(value[key]) for key in sorted(value)}
-    if isinstance(value, (list, tuple)):
-        return [_canonicalize(item) for item in value]
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, float):
-        if math.isnan(value):
-            return "NaN"
-        if math.isinf(value):
-            return "Infinity" if value > 0 else "-Infinity"
-        return float(f"{value:.12g}")
-    return value
-
-
 def canonical_json(obj: Any) -> str:
-    """Serialize a canonical JSON string with stable key order and floats."""
-    return json.dumps(
-        _canonicalize(obj),
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
+    """Serialize a canonical JSON string via Honbu's frozen canonical encoder."""
+    return canonical_text(obj)
 
 
 def sha256_of(canonical: str) -> str:
-    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return sha256_bytes(canonical.encode("utf-8"))
 
 
-def hash_source(source: dict[str, Any]) -> str:
-    return sha256_of(canonical_json(source))
+def hash_source(source: Mapping[str, Any]) -> str:
+    return honbu_hash_source(source)
 
 
 def file_hash(path: Path | str) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    return "sha256:" + digest.hexdigest()
+    return file_digest(Path(path))
 
 
 def checkpoint_hash(path: Path | str) -> str:
@@ -100,67 +80,35 @@ def model_hash(path: Path | str) -> str:
     return file_hash(path)
 
 
-def _seeded_slug(domain: str, value: str) -> str:
-    digest = hashlib.sha256(f"{domain}:{value}".encode()).hexdigest()
-    rng = random.Random(int(digest[:16], 16))
-    generator = coolname.generate.__self__
-    previous_random = generator.random
-    try:
-        coolname.replace_random(rng)
-        return coolname.generate_slug(2)
-    finally:
-        coolname.replace_random(previous_random)
-
-
-def deterministic_id(domain: str, digest: str) -> str:
-    """Two-word deterministic human ID, domain separated like dojo templates."""
-    return _seeded_slug(domain, digest)
-
-
 def fresh_run_id() -> str:
-    return coolname.generate_slug(2)
+    return deterministic_id("seed", fresh_seed())
 
 
 def config_id(config_digest: str) -> str:
-    return deterministic_id("config_hash", config_digest)
+    """Two-word deterministic config ID matching Honbu's ``{runtime.config_hash:coolname}``."""
+    return deterministic_id("value", config_digest)
 
 
 def prepared_dataset_id(prepared_digest: str) -> str:
     return deterministic_id("prepared_dataset_hash", prepared_digest)
 
 
-def _weights_source(model: ModelConfig) -> dict[str, Any]:
-    source = model.weights.model_dump(mode="json", exclude_none=True)
-    uri = model.weights.uri
-    if model.weights.source == "checkpoint" and uri and Path(uri).is_file():
-        source["uri"] = checkpoint_hash(uri)
-    return source
-
-
-# NOTE: `rendering` is intentionally absent from every entry below, and for a
-# stronger reason than `prediction` is. Rendering is downstream observation: it
-# cannot change a detection, a metric, or a result row, so an overlay must never
-# invalidate a result. The `detection-rendering` capability requires it
-# ("rendering moves no identity"), including `rendering.enabled` -- an enabled and
-# a disabled run must be identity-equal. Guarded by a test. Note that
-# `style_config` would additionally be dropped as a `SatiPath` even if `rendering`
-# were listed, but the block's exclusion here is what makes the guarantee whole.
+# NOTE: `rendering` is intentionally absent from every entry below AND marked
+# `DIRECTIVE` on `RootConfig`: rendering is downstream observation and cannot
+# change detections, metrics, or result rows. Guarded by test.
 #
-# NOTE: `prediction` is intentionally absent from every entry below, so per-slice
-# NMS parameters contribute to no `config_hash`. This is a deliberate, deferred
-# decision (`expose-backend-nms-params`), not an oversight: the values are recorded
-# in each run's `config/resolved.yaml` but two runs differing only in
-# `prediction.*` carry equal identities and different detections. A guard test
-# asserts the absence, so adding it here fails loudly and forces the identity
-# version bump to be deliberate. If it is ever hashed, a scope-aware
-# `prediction_hash` on `slice_prediction` rows is the better shape than folding it
-# into command-scoped `config_hash`.
-_ACTIVE_BLOCKS: dict[CommandName, tuple[str, ...]] = {
-    "prepare": ("experiment", "task", "runtime", "data", "slicing"),
-    "convert": ("experiment", "task", "runtime", "data"),
-    "train": ("experiment", "task", "runtime", "data", "slicing", "model", "training"),
+# NOTE: `prediction` is intentionally absent from every entry below AND marked
+# `DIRECTIVE` on `RootConfig` (deliberate deferred decision from
+# `expose-backend-nms-params`). Values remain recorded in `config/resolved.yaml`.
+# Guarded by test.
+#
+# NOTE: `experiment` is omitted here (and `experiment.name` is `DIRECTIVE`),
+# and `training.device` is `DIRECTIVE`, so neither enters `config_hash`.
+ACTIVE_BLOCKS: dict[CommandName, tuple[str, ...]] = {
+    "prepare": ("task", "runtime", "data", "slicing"),
+    "convert": ("task", "runtime", "data"),
+    "train": ("task", "runtime", "data", "slicing", "model", "training"),
     "eval": (
-        "experiment",
         "task",
         "runtime",
         "data",
@@ -169,67 +117,39 @@ _ACTIVE_BLOCKS: dict[CommandName, tuple[str, ...]] = {
         "evaluation",
         "results",
     ),
-    "infer": ("experiment", "task", "runtime", "slicing", "recombination", "results"),
-    "export": ("experiment", "task", "runtime"),
+    "infer": ("task", "runtime", "slicing", "recombination", "results"),
+    "export": ("task", "runtime"),
 }
 
-# Type-driven exclusion: portable paths (SatiPathMarker) and generated/derived
-# identities (HashDerivedMarker) never contribute to a behavioral config source.
-_EXCLUDED_SOURCE_PATHS: tuple[tuple[str, ...], ...] = (
-    *annotated_field_paths(RootConfig, SatiPathMarker),
-    *annotated_field_paths(RootConfig, HashDerivedMarker),
+# Retained alias for unhashed-block guard tests.
+_ACTIVE_BLOCKS = ACTIVE_BLOCKS
+
+CONFIG_HASH_SPEC = FieldHash(
+    name="config_hash",
+    include=ACTIVE_BLOCKS,
+    version=None,
 )
 
 
-def _remove_dotted(node: Any, path: tuple[str, ...]) -> None:
-    for part in path[:-1]:
-        if not isinstance(node, dict) or part not in node:
-            return
-        node = node[part]
-    if isinstance(node, dict):
-        node.pop(path[-1], None)
+def config_hash_source(cfg: RootConfig, command: CommandName) -> dict[str, Any]:
+    """Bare, command-aware projection of the config's pure behavioral fields.
 
-
-def config_hash_source(cfg: RootConfig, command: CommandName | None = None) -> dict[str, Any]:
-    """Bare, command-aware projection of the resolved config's behavior.
-
-    Top-level keys are config field names (no ``recipe``/``command``/``config``
-    envelope). Portable paths and generated/derived identities are excluded by
-    walking their markers; the ``model.weights`` byte-substitution exception is
-    applied last so a local initialization checkpoint contributes its bytes.
+    Delegates directly to Honbu's :func:`project_fields` over
+    :data:`CONFIG_HASH_SPEC`, stripping ``PortablePath``, ``DIRECTIVE``,
+    ``DERIVED``, and ``TEMPLATED`` fields automatically.
     """
-    active_command = command or cfg.runtime.command
-    if active_command not in _ACTIVE_BLOCKS:
-        raise ValueError("config_hash requires an active command")
-    dump = cfg.model_dump(mode="json", exclude_none=True)
-    active = _ACTIVE_BLOCKS[active_command]
-    source = {key: dump[key] for key in active if key in dump}
-    for path in _EXCLUDED_SOURCE_PATHS:
-        if path[0] in active:
-            _remove_dotted(source, path)
-    if "model" in source:
-        source["model"]["weights"] = _weights_source(cfg.model)
-    # opt-in recombination flags contribute only when on, so existing identities hold
-    if "recombination" in source:
-        for flag in ("prefer_whole_boxes", "drop_tile_edge_boxes"):
-            if not getattr(cfg.recombination, flag):
-                source["recombination"].pop(flag, None)
-    return source
+    return project_fields(CONFIG_HASH_SPEC, {"config": cfg, "command": command})
 
 
-def config_hash_full_source(
-    cfg: RootConfig, command: CommandName | None = None
-) -> dict[str, Any]:
+def config_hash_full_source(cfg: RootConfig, command: CommandName) -> dict[str, Any]:
     return config_hash_source(cfg, command)
 
 
-def config_hash(cfg: RootConfig, command: CommandName | None = None) -> str:
+def config_hash(cfg: RootConfig, command: CommandName) -> str:
     return hash_source(config_hash_source(cfg, command))
 
 
 def target_schema_hash_full_source(cfg: RootConfig) -> dict[str, Any]:
-    # The coordinate convention is a versioned constant of the target contract,
-    # not authored task configuration (`task` carries only `type`).
     return {
         "version": TARGET_SCHEMA_HASH_VERSION,
         "task": {"type": cfg.task.type},
@@ -247,7 +167,7 @@ def target_schema_hash(cfg: RootConfig) -> str:
     return hash_source(target_schema_hash_full_source(cfg))
 
 
-def class_mapping_hash_full_source(class_mapping: dict[int, str]) -> dict[str, Any]:
+def class_mapping_hash_full_source(class_mapping: Mapping[int, str]) -> dict[str, Any]:
     return {
         "version": CLASS_MAPPING_HASH_VERSION,
         "classes": [
@@ -257,7 +177,7 @@ def class_mapping_hash_full_source(class_mapping: dict[int, str]) -> dict[str, A
     }
 
 
-def class_mapping_hash(class_mapping: dict[int, str]) -> str:
+def class_mapping_hash(class_mapping: Mapping[int, str]) -> str:
     return hash_source(class_mapping_hash_full_source(class_mapping))
 
 
@@ -326,11 +246,8 @@ def recombination_hash_full_source(
 ) -> dict[str, Any]:
     """Scope-aware source: within-level params on ``level_merge``, both on ``final_merge``.
 
-    ``method`` is deliberately not duplicated into ``params`` — it is already the
-    ``strategy`` field. ``max_merge_growth`` is included in both scopes even under
-    ``method: nms``, where it is inert, so a run's identity always records the
-    bound that would have applied rather than making the param set
-    method-dependent.
+    ``prefer_whole_boxes`` (both scopes) and ``drop_tile_edge_boxes``
+    (``final_merge`` only) are hashed unconditionally.
     """
     if strategy_name is None:
         strategy_name, resolved_version = merge_strategy(recombination)
@@ -344,13 +261,11 @@ def recombination_hash_full_source(
         "match_metric": recombination.match_metric,
         "max_merge_growth": recombination.max_merge_growth,
         "within_level_threshold": recombination.within_level_threshold,
+        "prefer_whole_boxes": recombination.prefer_whole_boxes,
     }
-    if recombination.prefer_whole_boxes:  # only when on: off leaves identities unchanged
-        params["prefer_whole_boxes"] = True
     if scope == "final_merge":
         params["cross_level_threshold"] = recombination.cross_level_threshold
-        if recombination.drop_tile_edge_boxes:  # final stage only; hashed only when on
-            params["drop_tile_edge_boxes"] = True
+        params["drop_tile_edge_boxes"] = recombination.drop_tile_edge_boxes
     return {
         "version": RECOMBINATION_HASH_VERSION,
         "strategy": strategy_name,
@@ -380,7 +295,7 @@ def recombination_hash(
 def dataset_hash_full_source(
     fullframes: list[dict[str, Any]],
     annotations: list[dict[str, Any]],
-    class_mapping: dict[int, str],
+    class_mapping: Mapping[int, str],
 ) -> dict[str, Any]:
     """Logical full-frame/annotation identity; no pixels or slice artifacts."""
     canonical_frames = [
@@ -416,7 +331,7 @@ def dataset_hash_full_source(
 def dataset_hash(
     fullframes: list[dict[str, Any]],
     annotations: list[dict[str, Any]],
-    class_mapping: dict[int, str],
+    class_mapping: Mapping[int, str],
 ) -> str:
     return hash_source(dataset_hash_full_source(fullframes, annotations, class_mapping))
 
@@ -440,3 +355,184 @@ def prepared_dataset_hash_full_source(
 
 def prepared_dataset_hash(logical_dataset_hash: str, slicing: SlicingConfig) -> str:
     return hash_source(prepared_dataset_hash_full_source(logical_dataset_hash, slicing))
+
+
+# --------------------------------------------------------------------------- #
+# Honbu HashRegistry builders
+# --------------------------------------------------------------------------- #
+
+
+def _build_dataset_hash(ctx: Mapping[str, Any]) -> dict[str, Any] | None:
+    if "dataset_source" in ctx and ctx["dataset_source"] is not None:
+        return dict(ctx["dataset_source"])
+    if "fullframes" in ctx and "annotations" in ctx and "class_mapping" in ctx:
+        return dataset_hash_full_source(
+            ctx["fullframes"],
+            ctx["annotations"],
+            ctx["class_mapping"],
+        )
+    return None
+
+
+def _build_prepared_dataset_hash(ctx: Mapping[str, Any]) -> dict[str, Any] | None:
+    if "prepared_dataset_source" in ctx and ctx["prepared_dataset_source"] is not None:
+        return dict(ctx["prepared_dataset_source"])
+    if "dataset_hash" in ctx and ctx["dataset_hash"] is not None:
+        return prepared_dataset_hash_full_source(ctx["dataset_hash"], ctx["config"].slicing)
+    return None
+
+
+def _build_class_mapping_hash(ctx: Mapping[str, Any]) -> dict[str, Any] | None:
+    mapping = ctx.get("class_mapping")
+    if mapping is None:
+        return None
+    normalized = {int(k): str(v) for k, v in mapping.items()}
+    return class_mapping_hash_full_source(normalized)
+
+
+def _locate_init_checkpoint(ctx: Mapping[str, Any]) -> Path | None:
+    explicit = ctx.get("init_checkpoint")
+    if explicit is not None:
+        candidate = Path(explicit)
+        return candidate if candidate.is_file() else None
+    cfg: RootConfig = ctx["config"]
+    if cfg.model.weights.source != "checkpoint" or cfg.model.weights.uri is None:
+        return None
+    candidate = Path(cfg.model.weights.uri)
+    return candidate if candidate.is_file() else None
+
+
+def _locate_checkpoint(ctx: Mapping[str, Any]) -> Path | None:
+    path = ctx.get("checkpoint")
+    if path is None:
+        return None
+    candidate = Path(path)
+    return candidate if candidate.is_file() else None
+
+
+def _locate_model(ctx: Mapping[str, Any]) -> Path | None:
+    path = ctx.get("model")
+    if path is None:
+        return None
+    candidate = Path(path)
+    return candidate if candidate.is_file() else None
+
+
+HASH_REGISTRY = HashRegistry(
+    [
+        # Pure (reads_inputs=False)
+        CONFIG_HASH_SPEC,
+        SourceHash(
+            name="target_schema_hash",
+            build=lambda ctx: target_schema_hash_full_source(ctx["config"]),
+            reads_inputs=False,
+        ),
+        SourceHash(
+            name="model_config_hash",
+            build=lambda ctx: model_config_hash_full_source(ctx["config"].model),
+            reads_inputs=False,
+        ),
+        SourceHash(
+            name="preprocessing_hash",
+            build=lambda ctx: preprocessing_hash_full_source(
+                ctx.get("trained_slicing") or ctx["config"].slicing
+            ),
+            reads_inputs=False,
+        ),
+        SourceHash(
+            name="effective_preprocessing_hash",
+            build=lambda ctx: preprocessing_hash_full_source(ctx["config"].slicing),
+            reads_inputs=False,
+        ),
+        FannedHash(
+            name="recombination_hash",
+            build=lambda ctx: {
+                "level_merge": recombination_hash_full_source(
+                    ctx["config"].recombination, "level_merge"
+                ),
+                "final_merge": recombination_hash_full_source(
+                    ctx["config"].recombination, "final_merge"
+                ),
+            },
+            reads_inputs=False,
+        ),
+        # Input-reading (Wave 2, reads_inputs=True)
+        SourceHash(
+            name="dataset_hash",
+            build=_build_dataset_hash,
+            reads_inputs=True,
+        ),
+        SourceHash(
+            name="prepared_dataset_hash",
+            build=_build_prepared_dataset_hash,
+            reads_inputs=True,
+        ),
+        SourceHash(
+            name="class_mapping_hash",
+            build=_build_class_mapping_hash,
+            reads_inputs=True,
+        ),
+        ByteHash(
+            name="init_checkpoint_hash",
+            locate=_locate_init_checkpoint,
+            provenance="file_bytes",
+        ),
+        ByteHash(
+            name="checkpoint_hash",
+            locate=_locate_checkpoint,
+            provenance="file_bytes",
+        ),
+        ByteHash(
+            name="model_hash",
+            locate=_locate_model,
+            provenance="file_bytes",
+        ),
+    ],
+    root_type=RootConfig,
+)
+
+__all__ = [
+    "ACTIVE_BLOCKS",
+    "CHECKPOINT_HASH_VERSION",
+    "CLASS_MAPPING_HASH_VERSION",
+    "CONFIG_HASH_SPEC",
+    "DATASET_HASH_VERSION",
+    "HASH_REGISTRY",
+    "MODEL_CONFIG_HASH_VERSION",
+    "MODEL_HASH_VERSION",
+    "PREPARED_DATASET_HASH_VERSION",
+    "PREPROCESSING_HASH_VERSION",
+    "RECOMBINATION_HASH_VERSION",
+    "STRETCH_POLICY",
+    "TARGET_SCHEMA_HASH_VERSION",
+    "_ACTIVE_BLOCKS",
+    "canonical_bytes",
+    "canonical_json",
+    "checkpoint_hash",
+    "class_mapping_hash",
+    "class_mapping_hash_full_source",
+    "config_hash",
+    "config_hash_full_source",
+    "config_hash_source",
+    "config_id",
+    "dataset_hash",
+    "dataset_hash_full_source",
+    "deterministic_id",
+    "file_hash",
+    "fresh_run_id",
+    "hash_source",
+    "level_policy_hash_source",
+    "model_config_hash",
+    "model_config_hash_full_source",
+    "model_hash",
+    "prepared_dataset_hash",
+    "prepared_dataset_hash_full_source",
+    "prepared_dataset_id",
+    "preprocessing_hash",
+    "preprocessing_hash_full_source",
+    "recombination_hash",
+    "recombination_hash_full_source",
+    "sha256_of",
+    "target_schema_hash",
+    "target_schema_hash_full_source",
+]

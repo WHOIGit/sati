@@ -162,10 +162,11 @@ def test_hash_reverification(tmp_path):
         class_mapping={"0": "a"},
         hashes={
             "config_hash": HashWithSource(
-                value=config_hash(cfg), source=config_hash_full_source(cfg)
+                value=config_hash(cfg, "infer"),
+                source=config_hash_full_source(cfg, "infer"),
             ),
             "tampered": HashWithSource(
-                value=config_hash(cfg), source={"recipe": "other", "x": 1}
+                value=config_hash(cfg, "infer"), source={"recipe": "other", "x": 1}
             ),
         },
     )

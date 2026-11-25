@@ -1,4 +1,4 @@
-"""Backend arguments, prepared gates, canonical training artifacts, and CLI."""
+"""Backend arguments, prepared gates, canonical training artifacts, Honbu steps, fork, and CLI."""
 
 from __future__ import annotations
 
@@ -6,27 +6,36 @@ import csv
 import json
 import os
 import shutil
+from pathlib import Path
 
 import cv2
 import numpy as np
 import pytest
 import yaml
+from honbu.flow import Manifest, open_run
 from typer.testing import CliRunner
 
 from sati.backends import BackendTrainingArtifacts, UltralyticsBackend
 from sati.cli import app
-from sati.config_loader import compose_and_resolve
+from sati.config_loader import compose_and_resolve, resolve_configuration
 from sati.hashing import (
     class_mapping_hash,
     class_mapping_hash_full_source,
     preprocessing_hash,
 )
-from sati.manifests import HashWithSource, ManifestMetadata, SCHEMA_VERSION, write_metadata_sidecar
+from sati.manifests import (
+    SCHEMA_VERSION,
+    HashWithSource,
+    ManifestMetadata,
+    write_metadata_sidecar,
+)
+from sati.project import SATI_PROJECT
 from sati.train import (
     TrainRefusedError,
     check_prepared_gate,
     copy_native_figures,
     execute_train,
+    execute_train_run,
     locate_data_yaml,
     normalize_epoch_metrics,
 )
@@ -38,7 +47,9 @@ def _cfg(tmp_path, overrides=()):
             "data.source.uri=unused.json",
             f"data.prepared.uri={tmp_path}/prepared",
             "model.num_classes=2",
-            f"training_outputs.dir={tmp_path}/run",
+            f"output_root={tmp_path}",
+            "training_outputs.dir=run",
+            "training_outputs.dir_template=null",
             *overrides,
         ],
         command="train",
@@ -53,7 +64,7 @@ def _cfg(tmp_path, overrides=()):
 def _fake_prepared_tree(tmp_path, cfg):
     root = tmp_path / "prepared"
     yolo = root / "yolo"
-    yolo.mkdir(parents=True)
+    yolo.mkdir(parents=True, exist_ok=True)
     (yolo / "data.yaml").write_text(
         yaml.safe_dump(
             {
@@ -75,7 +86,15 @@ def _fake_prepared_tree(tmp_path, cfg):
                 "class_mapping_hash": HashWithSource(
                     value=class_mapping_hash({0: "ring", 1: "spiral"}),
                     source=class_mapping_hash_full_source({0: "ring", 1: "spiral"}),
-                )
+                ),
+                "dataset_hash": HashWithSource(
+                    value=cfg.data.prepared.dataset_hash or "sha256:" + "d" * 64,
+                    source={"version": "3", "stub": "dataset"},
+                ),
+                "prepared_dataset_hash": HashWithSource(
+                    value=cfg.data.prepared.prepared_dataset_hash or "sha256:" + "p" * 64,
+                    source={"version": "2", "stub": "prepared"},
+                ),
             },
         ),
         root / "manifests",
@@ -84,29 +103,46 @@ def _fake_prepared_tree(tmp_path, cfg):
 
 
 class FakeBackend:
-    def __init__(self, root):
+    def __init__(self, root: Path | None = None):
         self.root = root
         self.calls = []
 
     def train(self, data_yaml, cfg, *, resume_from=None):
-        self.calls.append(("train", data_yaml, resume_from))
-        weights = self.root / "weights"
-        weights.mkdir(parents=True)
+        self.calls.append(("train", data_yaml, resume_from, cfg.model.weights.model_dump()))
+        root = self.root or (cfg.training_outputs.backend.dir / "ultralytics")
+        weights = root / "weights"
+        weights.mkdir(parents=True, exist_ok=True)
         best, last = weights / "best.pt", weights / "last.pt"
         best.write_bytes(b"best")
         last.write_bytes(b"last")
-        with (self.root / "results.csv").open("w", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=["epoch", "metrics/mAP50(B)", "x"])
+        with (root / "results.csv").open("w", newline="") as handle:
+            writer = csv.DictWriter(
+                handle,
+                fieldnames=["epoch", "metrics/mAP50(B)", "metrics/mAP50-95(B)", "x"],
+            )
             writer.writeheader()
-            writer.writerow({"epoch": 0, "metrics/mAP50(B)": 0.5, "x": 7})
-        (self.root / "results.png").write_bytes(b"figure")
-        return BackendTrainingArtifacts(root=self.root, best=best, last=last)
+            writer.writerow(
+                {"epoch": 0, "metrics/mAP50(B)": 0.5, "metrics/mAP50-95(B)": 0.3, "x": 7}
+            )
+            writer.writerow(
+                {"epoch": 1, "metrics/mAP50(B)": 0.7, "metrics/mAP50-95(B)": 0.45, "x": 8}
+            )
+        (root / "results.png").write_bytes(b"figure")
+        return BackendTrainingArtifacts(root=root, best=best, last=last)
 
     def load(self, model_ref):
         self.calls.append(("load", model_ref))
 
-    def predict(self, slices, *, imgsz, confidence_threshold):
+    def predict(self, slices, *, imgsz, confidence_threshold, iou=0.7, agnostic_nms=False):
         return [[] for _ in slices]
+
+
+def _fake_finalize(source, *, role, output_dir, contract):
+    output_dir.mkdir(parents=True, exist_ok=True)
+    digest = "sha256:" + (role[0] * 64)
+    destination = output_dir / f"{role}.{digest[-6:]}.pt"
+    shutil.copy2(source, destination)
+    return destination, digest
 
 
 def test_locate_data_yaml_and_prepared_gate(tmp_path):
@@ -136,6 +172,64 @@ def test_training_normalization_helpers(tmp_path):
 
 
 @pytest.mark.parametrize("figures_enabled", [True, False])
+def test_execute_train_run_honbu_steps_best_progress_and_artifacts(
+    tmp_path, monkeypatch, figures_enabled
+):
+    cfg_probe = _cfg(
+        tmp_path,
+        [f"training_outputs.figures.enabled={str(figures_enabled).lower()}"],
+    )
+    _fake_prepared_tree(tmp_path, cfg_probe)
+    loaded, res, _ = resolve_configuration(
+        [
+            "data.source.uri=unused.json",
+            f"data.prepared.uri={tmp_path}/prepared",
+            "model.num_classes=2",
+            f"output_root={tmp_path}",
+            "training_outputs.dir=run",
+            "training_outputs.dir_template=null",
+            f"training_outputs.figures.enabled={str(figures_enabled).lower()}",
+        ],
+        command="train",
+        base_dir=tmp_path,
+    )
+    backend = FakeBackend()
+    monkeypatch.setattr("sati.train.finalize_checkpoint", _fake_finalize)
+
+    with open_run(res, composed=loaded.composed, project=SATI_PROJECT, argv_text="train") as run:
+        checkpoint, digest = execute_train_run(run, backend=backend)
+
+    run_dir = tmp_path / "run"
+    manifest = Manifest.load(run_dir)
+    assert manifest.state == "completed"
+    assert (run_dir / "manifest.json").is_file()
+    assert not (run_dir / "run_manifest.json").exists()
+    assert (run_dir / "config" / "cli.txt").read_text().strip() == "train"
+    assert (run_dir / "config" / "resolved.yaml").is_file()
+    assert (run_dir / "config" / "composed.yaml").is_file()
+    assert not (run_dir / "config" / "resolved.json").exists()
+    assert not (run_dir / "config" / "overrides.txt").exists()
+
+    assert checkpoint.parent == run_dir / "checkpoints"
+    assert digest.startswith("sha256:")
+    assert manifest.data["artifacts"]["best_checkpoint"] == f"checkpoints/{checkpoint.name}"
+    assert manifest.data["artifacts"]["last_checkpoint"].startswith("checkpoints/last.")
+    assert manifest.data["hashes"]["checkpoint_hash"]["value"].startswith("sha256:")
+    assert manifest.data["best"]["epoch"] == 1
+    assert manifest.data["best"]["metrics"]["validation.map50_95"] == pytest.approx(0.45)
+    assert manifest.data["progress"]["epoch"] == 1
+    assert manifest.data["progress"]["epochs_completed"] == 2
+    assert manifest.satisfied_steps() == frozenset({"gate", "fit", "metrics", "figures"})
+    events = [entry["event"] for entry in manifest.data["timeline"]]
+    if figures_enabled:
+        assert "step:figures:completed" in events
+        assert (run_dir / "figures" / "ultralytics" / "results.png").is_file()
+    else:
+        assert "step:figures:not_applicable" in events
+        assert not (run_dir / "figures" / "ultralytics" / "results.png").exists()
+
+
+@pytest.mark.parametrize("figures_enabled", [True, False])
 def test_execute_train_canonicalizes_artifacts(tmp_path, monkeypatch, figures_enabled):
     cfg = _cfg(
         tmp_path,
@@ -144,15 +238,7 @@ def test_execute_train_canonicalizes_artifacts(tmp_path, monkeypatch, figures_en
     _fake_prepared_tree(tmp_path, cfg)
     native = cfg.training_outputs.backend.dir / "ultralytics"
     backend = FakeBackend(native)
-
-    def fake_finalize(source, *, role, output_dir, contract):
-        output_dir.mkdir(parents=True, exist_ok=True)
-        digest = "sha256:" + (role[0] * 64)
-        destination = output_dir / f"{role}.{digest[-6:]}.pt"
-        shutil.copy2(source, destination)
-        return destination, digest
-
-    monkeypatch.setattr("sati.train.finalize_checkpoint", fake_finalize)
+    monkeypatch.setattr("sati.train.finalize_checkpoint", _fake_finalize)
     checkpoint, digest = execute_train(cfg, backend=backend)
     assert checkpoint.parent == cfg.training_outputs.checkpoints.dir
     assert digest.startswith("sha256:")
@@ -165,9 +251,6 @@ def test_execute_train_canonicalizes_artifacts(tmp_path, monkeypatch, figures_en
 
 def test_ultralytics_backend_train_kwargs(tmp_path, monkeypatch):
     captured = {}
-    # Set exactly one augment; every other augment must stay out of the call so
-    # stock Ultralytics defaults apply. Stock Ultralytics rejects ``knob=None``,
-    # so the fake asserts what the real backend would enforce.
     cfg = _cfg(
         tmp_path,
         [
@@ -184,7 +267,6 @@ def test_ultralytics_backend_train_kwargs(tmp_path, monkeypatch):
 
         def train(self, **kwargs):
             captured["kwargs"] = kwargs
-            # Stock Ultralytics raises TypeError on any ``knob=None``.
             none_kwargs = [name for name, value in kwargs.items() if value is None]
             assert none_kwargs == [], f"None-valued kwargs reached Ultralytics: {none_kwargs}"
             weights = cfg.training_outputs.backend.dir / "ultralytics" / "weights"
@@ -198,9 +280,6 @@ def test_ultralytics_backend_train_kwargs(tmp_path, monkeypatch):
     assert captured["kwargs"]["seed"] == cfg.runtime.seed
     assert captured["kwargs"]["project"] == str(cfg.training_outputs.backend.dir)
     assert captured["kwargs"]["name"] == "ultralytics"
-    # SATI augmentation is off by default: every numeric knob is forwarded at
-    # its off-value, the one authored knob carries its value, and auto_augment
-    # (a detection no-op with no off-value) stays null and is never forwarded.
     assert captured["kwargs"]["fliplr"] == 0.5
     for off in ("hsv_h", "hsv_s", "hsv_v", "translate", "scale", "flipud", "mosaic", "erasing"):
         assert captured["kwargs"][off] == 0.0
@@ -243,7 +322,7 @@ def _tiny_coco(tmp_path):
     )
 
 
-def test_cli_prepare_end_to_end_and_reuse(tmp_path, monkeypatch):
+def test_cli_prepare_end_to_end_reuse_and_clobber(tmp_path, monkeypatch):
     _tiny_coco(tmp_path)
     monkeypatch.chdir(tmp_path)
     args = [
@@ -252,16 +331,145 @@ def test_cli_prepare_end_to_end_and_reuse(tmp_path, monkeypatch):
         "model.num_classes=1",
         "slicing.nominal_slice_size=64",
         "slicing.size_gate_px=4",
-        f"prepare_outputs.dir={tmp_path}/prepared",
+        f"prepared_cache_root={tmp_path}/cache",
     ]
     first = CliRunner().invoke(app, args)
     assert first.exit_code == 0, first.output
-    root = tmp_path / "prepared"
+    products = list((tmp_path / "cache").iterdir())
+    assert len(products) == 1
+    root = products[0]
     assert (root / "config" / "resolved.yaml").is_file()
-    assert json.loads((root / "prepare_manifest.json").read_text())["status"] == "complete"
+    assert (root / "config" / "cli.txt").is_file()
+    assert not (root / "prepare_manifest.json").exists()
+    manifest = Manifest.load(root)
+    assert manifest.state == "completed"
+    assert "prepared_dataset_hash" in manifest.data["hashes"]
+    assert "dataset_hash" in manifest.data["hashes"]
+    assert "class_mapping_hash" in manifest.data["hashes"]
+    assert manifest.data["progress"]["slices_by_level"]
+    assert manifest.data["identities"]["prepared_dataset_id"] == root.name
+
+    # Second run reuses cleanly without opening a new invocation
     second = CliRunner().invoke(app, args)
-    assert second.exit_code == 0
+    assert second.exit_code == 0, second.output
     assert "reused" in second.output
+    assert len(Manifest.load(root).data["invocations"]) == 1
+
+    # Corrupting manifest state to incomplete refuses without --clobber
+    raw_manifest = json.loads((root / "manifest.json").read_text())
+    raw_manifest["timeline"].append({"event": "error", "at": "2026-01-01T00:00:00+00:00"})
+    (root / "manifest.json").write_text(json.dumps(raw_manifest))
+    refused = CliRunner().invoke(app, args)
+    assert refused.exit_code == 1
+    assert "not empty" in refused.output
+
+    # --clobber rebuilds cleanly inside prepared_cache_root
+    clobbered = CliRunner().invoke(app, ["prepare", "--clobber", *args[1:]])
+    assert clobbered.exit_code == 0, clobbered.output
+    assert Manifest.load(root).state == "completed"
+
+
+def test_cli_train_fork_from_best_last_and_explicit_weights_override(tmp_path, monkeypatch):
+    _tiny_coco(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    # Prepare first so train has a real prepared product
+    prep = CliRunner().invoke(
+        app,
+        [
+            "prepare",
+            "data.source.uri=anns.json",
+            "model.num_classes=1",
+            "slicing.nominal_slice_size=64",
+            "slicing.size_gate_px=4",
+            f"prepared_cache_root={tmp_path}/cache",
+        ],
+    )
+    assert prep.exit_code == 0, prep.output
+    prepared_dir = next((tmp_path / "cache").iterdir())
+
+    fake_backend = FakeBackend()
+    monkeypatch.setattr("sati.train.UltralyticsBackend", lambda: fake_backend)
+    monkeypatch.setattr("sati.train.finalize_checkpoint", _fake_finalize)
+
+    # 1. Parent training run
+    parent_res = CliRunner().invoke(
+        app,
+        [
+            "train",
+            "data.source.uri=anns.json",
+            f"data.prepared.uri={prepared_dir}",
+            "model.num_classes=1",
+            "slicing.nominal_slice_size=64",
+            "slicing.size_gate_px=4",
+            f"output_root={tmp_path}/runs",
+            "training_outputs.dir=parent_run",
+            "training_outputs.dir_template=null",
+        ],
+    )
+    assert parent_res.exit_code == 0, parent_res.output
+    parent_dir = tmp_path / "runs" / "parent_run"
+    parent_manifest = Manifest.load(parent_dir)
+    assert parent_manifest.state == "completed"
+
+    # 2. Fork defaulting to best_checkpoint
+    fork_best = CliRunner().invoke(
+        app,
+        [
+            "train",
+            "--fork-from",
+            str(parent_dir),
+            "training.epochs=20",
+            "training_outputs.dir=fork_best",
+            "training_outputs.dir_template=null",
+        ],
+    )
+    assert fork_best.exit_code == 0, fork_best.output
+    fork_best_dir = tmp_path / "runs" / "fork_best"
+    fb_manifest = Manifest.load(fork_best_dir)
+    assert fb_manifest.state == "completed"
+    assert fb_manifest.data["parent"]["run_dir"] == str(parent_dir.resolve())
+    assert fb_manifest.data["parent"]["artifact_key"] == "best_checkpoint"
+    assert "init_checkpoint_hash" in fb_manifest.data["hashes"]
+    expected_best = (parent_dir / parent_manifest.data["artifacts"]["best_checkpoint"]).resolve()
+    assert fake_backend.calls[-1][3]["source"] == "checkpoint"
+    assert Path(fake_backend.calls[-1][3]["uri"]).resolve() == expected_best
+
+    # 3. Fork selecting --fork-artifact last_checkpoint
+    fork_last = CliRunner().invoke(
+        app,
+        [
+            "train",
+            "--fork-from",
+            str(parent_dir),
+            "--fork-artifact",
+            "last_checkpoint",
+            "training_outputs.dir=fork_last",
+            "training_outputs.dir_template=null",
+        ],
+    )
+    assert fork_last.exit_code == 0, fork_last.output
+    fork_last_dir = tmp_path / "runs" / "fork_last"
+    fl_manifest = Manifest.load(fork_last_dir)
+    assert fl_manifest.data["parent"]["artifact_key"] == "last_checkpoint"
+    expected_last = (parent_dir / parent_manifest.data["artifacts"]["last_checkpoint"]).resolve()
+    assert Path(fake_backend.calls[-1][3]["uri"]).resolve() == expected_last
+
+    # 4. Fork with explicit model.weights.uri override wins over parent artifact
+    explicit_ckpt = tmp_path / "custom_init.pt"
+    explicit_ckpt.write_bytes(b"custom-init")
+    fork_explicit = CliRunner().invoke(
+        app,
+        [
+            "train",
+            "--fork-from",
+            str(parent_dir),
+            f"model.weights.uri={explicit_ckpt}",
+            "training_outputs.dir=fork_explicit",
+            "training_outputs.dir_template=null",
+        ],
+    )
+    assert fork_explicit.exit_code == 0, fork_explicit.output
+    assert Path(fake_backend.calls[-1][3]["uri"]).resolve() == explicit_ckpt.resolve()
 
 
 @pytest.mark.skipif(

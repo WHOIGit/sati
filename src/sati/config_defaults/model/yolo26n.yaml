@@ -4,5 +4,5 @@ architecture:
 weights:
   source: library
   uri: yolo26n.pt
-num_classes: ???
+num_classes: null
 imgsz: null

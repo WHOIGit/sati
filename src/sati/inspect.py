@@ -1,28 +1,59 @@
-"""Read-only config and artifact introspection."""
+"""Read-only config, drift, N-way compare, and artifact introspection."""
 
 from __future__ import annotations
 
 import json
 import statistics
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
-from typing import Annotated, Any, Literal, Optional
+from typing import Annotated, Any, Literal
 
 import typer
 import yaml
+from honbu.cli import (
+    exit_on_refusal,
+    resolve_positional_config,
+    select_config_source,
+    split_dash_rule,
+    validate_override_tokens,
+)
+from honbu.cli.presets import (
+    DEFAULT_OPERAND,
+    HYDRA_CONTEXT_SETTINGS,
+    PACKAGED_OPERAND,
+    ConfigDirsOpt,
+    ConfigOpt,
+    ResolvedOpt,
+)
+from honbu.compare import (
+    ABSENT,
+    Comparison,
+    ComparisonLevel,
+    ConfigOperand,
+    HashComparison,
+    compare_operands,
+    render_comparison,
+)
+from honbu.errors import HonbuError, RefusalError, TemplateError
+from honbu.flow import CommandSpec, Manifest, Resolution, load_config, resolve as honbu_resolve
+from honbu.flow.compose import prior_config_path
+from honbu.materialize import (
+    FileDrift,
+    compare_materialized_config,
+    materialized_file_drift,
+    plan_materialization,
+    render_file_drift,
+)
 from rich.console import Console
 from rich.table import Table
 
-from sati.checkpoints import (
-    GEOMETRY_SLICING_FIELDS,
-    PINNED_SLICING_FIELDS,
-    read_checkpoint_metadata,
-)
-from sati.config_loader import resolve_configuration
+from sati.checkpoints import read_checkpoint_metadata
 from sati.config_schemas import CommandName, RootConfig
+from sati.errors import SatiError
 from sati.hashing import (
     checkpoint_hash,
     config_hash,
-    config_hash_source,
     model_config_hash,
     preprocessing_hash,
     target_schema_hash,
@@ -37,6 +68,12 @@ from sati.manifests import (
     read_metadata_sidecar,
     verify_metadata_hashes,
 )
+from sati.project import (
+    COMMAND_REGISTRY,
+    HASH_REGISTRY,
+    MATERIALIZATION_SCOPES,
+    SATI_PROJECT,
+)
 
 inspect_app = typer.Typer(name="inspect", no_args_is_help=True)
 console = Console()
@@ -45,6 +82,24 @@ OutputFormat = Annotated[
     Literal["text", "json"],
     typer.Option("--format", help="text or json"),
 ]
+
+_VALID_COMMANDS: frozenset[str] = frozenset(COMMAND_REGISTRY.names)
+
+
+def _is_run_dir(path: Path) -> bool:
+    return path.is_dir() and (
+        (path / "manifest.json").is_file()
+        or (path / "config" / "resolved.yaml").is_file()
+    )
+
+
+def _refusal_context(fmt: str):
+    if fmt == "json":
+        def _on_error(err: HonbuError) -> None:
+            typer.echo(json.dumps({"error": str(err), "type": type(err).__name__}))
+
+        return exit_on_refusal(prog="sati", on_error=_on_error)
+    return exit_on_refusal(prog="sati")
 
 
 def _flatten(value: dict[str, Any], prefix: str = "") -> dict[str, Any]:
@@ -60,7 +115,7 @@ def _flatten(value: dict[str, Any], prefix: str = "") -> dict[str, Any]:
 
 def _emit(summary: dict[str, Any], fmt: str, title: str) -> None:
     if fmt == "json":
-        console.print_json(json.dumps(summary, default=str))
+        typer.echo(json.dumps(summary, indent=2, default=str))
         return
     table = Table(title=title)
     table.add_column("field")
@@ -70,114 +125,336 @@ def _emit(summary: dict[str, Any], fmt: str, title: str) -> None:
     console.print(table)
 
 
-def summarize_config(cfg: RootConfig) -> dict[str, Any]:
+def _serialize_value(value: Any) -> Any:
+    if value is ABSENT:
+        return None
+    if isinstance(value, Path):
+        return str(value)
+    return value
+
+
+def comparison_to_dict(comparison: Comparison) -> dict[str, Any]:
+    return {
+        "level": comparison.level,
+        "labels": list(comparison.labels),
+        "differences": [
+            {
+                "path": diff.path,
+                "values": {
+                    label: ("<absent>" if val is ABSENT else _serialize_value(val))
+                    for label, val in zip(comparison.labels, diff.values)
+                },
+                "moved_hashes": list(diff.moved_hashes),
+                "excluded": diff.excluded,
+            }
+            for diff in comparison.differences
+        ],
+        "residual_paths": list(comparison.residual_paths),
+        "opaque_hashes": list(comparison.opaque_hashes),
+        "hash_comparisons": [
+            {
+                "name": hc.name,
+                "equal": hc.equal,
+                "values": {
+                    label: val for label, val in zip(comparison.labels, hc.values)
+                },
+                "source_differences": [
+                    {
+                        "path": sdiff.path,
+                        "values": {
+                            label: ("<absent>" if val is ABSENT else _serialize_value(val))
+                            for label, val in zip(comparison.labels, sdiff.values)
+                        },
+                    }
+                    for sdiff in hc.source_differences
+                ],
+            }
+            for hc in comparison.hash_comparisons
+        ],
+    }
+
+
+def file_drift_to_dict(drift: FileDrift) -> dict[str, Any]:
+    return {
+        "local_root": str(drift.local_root),
+        "packaged_root": str(drift.packaged_root),
+        "has_drift": drift.has_drift,
+        "modified": list(drift.modified),
+        "unchanged": list(drift.unchanged),
+        "local_only": list(drift.local_only),
+        "packaged_only": list(drift.packaged_only),
+    }
+
+
+def summarize_config(
+    target: Resolution | RootConfig,
+    *,
+    command: CommandName | None = None,
+) -> dict[str, Any]:
+    if isinstance(target, Resolution):
+        cfg: RootConfig = target.config
+        cmd_slug = target.command.slug
+        return {
+            "valid": True,
+            "command": cmd_slug,
+            "run_id": cfg.runtime.run_id,
+            "config_id": cfg.runtime.config_id,
+            "active_output": str(target.target) if target.target is not None else None,
+            "hashes": dict(target.digests),
+            "deferred": list(target.deferred),
+            "resolved": target.portable.model_dump(mode="json", exclude_none=False),
+        }
+    active_cmd: CommandName = command or "train"
+    active_dir = target.output_for(active_cmd).dir
     return {
         "valid": True,
-        "command": cfg.runtime.command,
-        "run_id": cfg.runtime.run_id,
-        "config_id": cfg.runtime.config_id,
-        "active_output": str(cfg.output_for(cfg.runtime.command).dir),
+        "command": active_cmd,
+        "run_id": target.runtime.run_id,
+        "config_id": target.runtime.config_id,
+        "active_output": str(active_dir) if active_dir is not None else None,
         "hashes": {
-            "config_hash": config_hash(cfg),
-            "target_schema_hash": target_schema_hash(cfg),
-            "model_config_hash": model_config_hash(cfg.model),
-            "preprocessing_hash": preprocessing_hash(cfg.slicing),
+            "config_hash": config_hash(target, active_cmd),
+            "target_schema_hash": target_schema_hash(target),
+            "model_config_hash": model_config_hash(target.model),
+            "preprocessing_hash": preprocessing_hash(target.slicing),
         },
-        "resolved": cfg.model_dump(mode="json", exclude_none=False),
+        "deferred": list(HASH_REGISTRY.deferred_names),
+        "resolved": target.model_dump(mode="json", exclude_none=False),
     }
 
 
-def _diff(left: Any, right: Any, prefix: str = "") -> dict[str, dict[str, Any]]:
-    if isinstance(left, dict) and isinstance(right, dict):
-        result: dict[str, dict[str, Any]] = {}
-        for key in sorted(set(left) | set(right)):
-            result.update(_diff(left.get(key), right.get(key), f"{prefix}{key}."))
-        return result
-    if left == right:
-        return {}
-    return {prefix.removesuffix("."): {"left": left, "right": right}}
-
-
-# The slicing subfields ``preprocessing_hash`` reads (see
-# hashing.preprocessing_hash_full_source), split by whether a checkpoint pins them.
-# The rest of ``slicing`` (target gates) feeds other identities, not preprocessing.
-#
-# Pinned fields are model-coupled: a difference here means the configs are not
-# mutually runnable against one checkpoint. Geometry fields are overridable at
-# infer/eval time, so a difference is a deliberate re-slice rather than a
-# compatibility break, and grouping it apart keeps the two readable at a glance.
-_PINNED_PREPROCESSING_FIELDS = frozenset(PINNED_SLICING_FIELDS)
-_GEOMETRY_PREPROCESSING_FIELDS = frozenset(GEOMETRY_SLICING_FIELDS)
-_PREPROCESSING_SLICING_FIELDS = _PINNED_PREPROCESSING_FIELDS | _GEOMETRY_PREPROCESSING_FIELDS
-
-
-def _leaf_paths(value: Any, prefix: str = "") -> set[str]:
-    """Dotted leaf paths of a nested mapping (lists count as leaves)."""
-    if isinstance(value, dict) and value:
-        paths: set[str] = set()
-        for key, child in value.items():
-            paths |= _leaf_paths(child, f"{prefix}{key}.")
-        return paths
-    return {prefix[:-1]} if prefix else set()
-
-
-def _covering_hashes(path: str, config_paths: frozenset[str]) -> set[str]:
-    """Behavioral hashes whose source reads this full-config dotted path."""
-    parts = tuple(path.split("."))
-    top = parts[0]
-    covers: set[str] = set()
-    if top == "task":
-        covers.add("target_schema_hash")
-    if top == "model" and (
-        parts[1:2] == ("architecture",) or parts[1:] in {("num_classes",), ("imgsz",)}
-    ):
-        covers.add("model_config_hash")
-    if top == "slicing" and len(parts) >= 2:
-        if parts[1] in _PINNED_PREPROCESSING_FIELDS:
-            covers.add("preprocessing_hash")
-        elif parts[1] in _GEOMETRY_PREPROCESSING_FIELDS:
-            # Reported apart from `preprocessing_hash`: re-slicing moves the
-            # effective identity, not the checkpoint-pinned compatibility one.
-            covers.add("effective_preprocessing_hash")
-    # `config_hash_source` is now a bare, self-excluding projection: its leaf
-    # paths are exactly the config paths it reads (dojo's idiom), so membership
-    # decides coverage — generated/portable-path exclusion is already applied.
-    if path in config_paths:
-        covers.add("config_hash")
-    return covers
-
-
-def summarize_config_compare(left: RootConfig, right: RootConfig) -> dict[str, Any]:
-    """Group every config difference under the hash source(s) that read it.
-
-    Differences no behavioral hash reads — portable paths, generated identities,
-    fields inactive for the command — fall to ``other``. Everything is keyed by
-    full-config dotted path, so ``other`` reads as residual config differences.
-    """
-    config_paths: frozenset[str] = frozenset()
+def _infer_run_command(reference: Path) -> CommandName | None:
+    candidate = reference.resolve()
+    run_dir = candidate
+    if candidate.is_file():
+        _, run_dir = prior_config_path(candidate, candidate.name)
+    manifest_path = run_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return None
     try:
-        config_paths = frozenset(
-            _leaf_paths(config_hash_source(left)) | _leaf_paths(config_hash_source(right))
-        )
-    except ValueError:
-        pass
-    grouped: dict[str, dict[str, Any]] = {
-        "config_hash": {},
-        "target_schema_hash": {},
-        "model_config_hash": {},
-        "preprocessing_hash": {},
-        "effective_preprocessing_hash": {},
-        "other": {},
-    }
-    all_diffs = _diff(left.model_dump(mode="json"), right.model_dump(mode="json"))
-    for path, delta in all_diffs.items():
-        covers = _covering_hashes(path, config_paths)
-        if covers:
-            for name in covers:
-                grouped[name][path] = delta
+        manifest = Manifest.load(run_dir)
+    except (HonbuError, OSError, ValueError):
+        return None
+    cmd_segments = manifest.data.get("command")
+    if isinstance(cmd_segments, list) and cmd_segments:
+        slug = "-".join(str(seg) for seg in cmd_segments)
+        if slug in _VALID_COMMANDS:
+            return slug  # type: ignore[return-value]
+    return None
+
+
+def _compare_run_dir_wave2_hashes(
+    comparison: Comparison,
+    run_dirs: Sequence[Path],
+) -> Comparison:
+    """When comparing run directories at ``by_hash``, compare recorded Wave 2 hashes."""
+    manifests: list[Mapping[str, Any]] = []
+    for run_dir in run_dirs:
+        manifest_path = run_dir / "manifest.json"
+        if not manifest_path.is_file():
+            return comparison
+        try:
+            manifests.append(Manifest.load(run_dir).data)
+        except (HonbuError, OSError, ValueError):
+            return comparison
+
+    extra_comparisons: list[HashComparison] = []
+    still_opaque: list[str] = []
+    for hash_name in comparison.opaque_hashes:
+        values: list[str | None] = []
+        for data in manifests:
+            recorded = (data.get("hashes") or {}).get(hash_name)
+            val = recorded.get("value") if isinstance(recorded, Mapping) else None
+            values.append(str(val) if val is not None else None)
+        if any(v is not None for v in values):
+            equal = len(set(values)) == 1 and values[0] is not None
+            extra_comparisons.append(
+                HashComparison(
+                    name=hash_name,
+                    equal=equal,
+                    values=tuple(values),
+                    source_differences=(),
+                )
+            )
         else:
-            grouped["other"][path] = delta
-    return grouped
+            still_opaque.append(hash_name)
+
+    return replace(
+        comparison,
+        hash_comparisons=(*comparison.hash_comparisons, *extra_comparisons),
+        opaque_hashes=tuple(still_opaque),
+    )
+
+
+def summarize_config_compare(
+    operands: Sequence[ConfigOperand],
+    *,
+    level: ComparisonLevel = "behavioral",
+    command: CommandName | None = None,
+    cwd: Path | None = None,
+) -> Comparison:
+    """N-way schema- and hash-aware comparison backed by :mod:`honbu.compare`."""
+    all_run_dirs = all(
+        op.source in {"resolved", "composed"}
+        and op.reference is not None
+        and Path(op.reference).is_dir()
+        for op in operands
+    )
+    effective_command = command
+    if level == "by_hash" and effective_command is None and all_run_dirs:
+        inferred = {_infer_run_command(Path(op.reference)) for op in operands if op.reference}
+        inferred.discard(None)
+        if len(inferred) == 1:
+            effective_command = next(iter(inferred))
+
+    result = compare_operands(
+        operands,
+        project=SATI_PROJECT,
+        level=level,
+        command=effective_command,
+        cwd=cwd,
+    )
+    if level == "by_hash" and all_run_dirs:
+        run_dirs = [Path(op.reference).resolve() for op in operands if op.reference is not None]
+        result = _compare_run_dir_wave2_hashes(result, run_dirs)
+    return result
+
+
+def _filter_file_drift_by_scopes(
+    drift: FileDrift,
+    local_root: Path,
+    scopes: Sequence[str],
+    *,
+    cwd: Path | None = None,
+) -> FileDrift:
+    plan = plan_materialization(
+        local_root,
+        project=SATI_PROJECT,
+        scopes=MATERIALIZATION_SCOPES,
+        selected=tuple(scopes),
+        cwd=cwd,
+    )
+    allowed = {
+        item.destination.relative_to(plan.destination).as_posix() for item in plan.files
+    }
+    return FileDrift(
+        local_root=drift.local_root,
+        packaged_root=drift.packaged_root,
+        modified=tuple(p for p in drift.modified if p in allowed),
+        unchanged=tuple(p for p in drift.unchanged if p in allowed),
+        local_only=drift.local_only,
+        packaged_only=tuple(p for p in drift.packaged_only if p in allowed),
+    )
+
+
+def summarize_config_drift(
+    local_root: Path = Path("configs"),
+    *,
+    config_token: str | None = None,
+    config_file: Path | None = None,
+    scopes: Sequence[str] = (),
+    extra_dirs: Sequence[Path | str] = (),
+    overrides: Sequence[str] = (),
+    level: ComparisonLevel = "authored",
+    command: CommandName | None = None,
+    cwd: Path | None = None,
+) -> tuple[FileDrift, Comparison]:
+    """Audit a local ``./configs`` tree against packaged defaults (file + semantic drift)."""
+    base = (cwd or Path.cwd()).resolve()
+    resolved_local = (
+        local_root.resolve() if local_root.is_absolute() else (base / local_root).resolve()
+    )
+    file_drift = materialized_file_drift(
+        resolved_local,
+        project=SATI_PROJECT,
+        exclude=("AGENTS.md",),
+        cwd=base,
+    )
+    if scopes:
+        file_drift = _filter_file_drift_by_scopes(file_drift, resolved_local, scopes, cwd=base)
+
+    if config_file is None and config_token is None:
+        semantic = compare_materialized_config(
+            resolved_local,
+            project=SATI_PROJECT,
+            overrides=overrides,
+            level=level,
+            command=command,
+            cwd=base,
+        )
+        return file_drift, semantic
+
+    pkg_root = file_drift.packaged_root.resolve()
+    if config_file is None and config_token is not None:
+        stem = config_token.removesuffix(".yaml")
+        if (pkg_root / f"{stem}.yaml").is_file() and not Path(config_token).is_file():
+            semantic = compare_materialized_config(
+                resolved_local,
+                project=SATI_PROJECT,
+                config_name=stem,
+                overrides=overrides,
+                level=level,
+                command=command,
+                cwd=base,
+            )
+            return file_drift, semantic
+
+    if config_file is not None:
+        candidate = config_file if config_file.is_absolute() else (base / config_file)
+        if not candidate.is_file():
+            raise RefusalError(f"configuration file does not exist: {config_file}")
+        located = candidate.resolve()
+        operand_label = str(config_file)
+    else:
+        assert config_token is not None
+        located = resolve_positional_config(
+            config_token,
+            project=SATI_PROJECT,
+            extra_dirs=extra_dirs,
+            cwd=base,
+        )
+        operand_label = config_token
+
+    matched_packaged: str | None = None
+    for root in (resolved_local, pkg_root):
+        try:
+            rel = located.relative_to(root)
+        except ValueError:
+            continue
+        if rel.suffix.lower() == ".yaml" and (pkg_root / rel).is_file():
+            matched_packaged = rel.with_suffix("").as_posix()
+            break
+
+    packaged_operand = (
+        ConfigOperand(
+            source="packaged",
+            config_name=matched_packaged,
+            label=(
+                "packaged"
+                if matched_packaged == "config"
+                else f"packaged:{matched_packaged}"
+            ),
+        )
+        if matched_packaged is not None
+        else ConfigOperand(source="packaged", label="packaged")
+    )
+    semantic = compare_operands(
+        (
+            packaged_operand,
+            ConfigOperand(
+                source="file",
+                reference=located,
+                overrides=tuple(overrides),
+                extra_dirs=tuple(extra_dirs),
+                label=operand_label,
+            ),
+        ),
+        project=SATI_PROJECT,
+        level=level,
+        command=command,
+        cwd=base,
+    )
+    return file_drift, semantic
 
 
 def _distribution(values: list[float]) -> dict[str, Any]:
@@ -193,6 +470,8 @@ def _distribution(values: list[float]) -> dict[str, Any]:
 
 def summarize_dataset(root: Path) -> dict[str, Any]:
     manifests = root / "manifests" if (root / "manifests").is_dir() else root
+    if not (manifests / "fullframes.parquet").is_file():
+        raise SatiError(f"no canonical dataset manifests under {root}")
     fullframes = read_manifest(manifests / "fullframes.parquet", FULLFRAMES_SCHEMA).to_pylist()
     annotations = read_manifest(manifests / "annotations.parquet", ANNOTATIONS_SCHEMA).to_pylist()
     metadata = read_metadata_sidecar(manifests)
@@ -216,15 +495,15 @@ def summarize_dataset(root: Path) -> dict[str, Any]:
         "box_long_side": _distribution(
             [max(a["bbox_w"], a["bbox_h"]) for a in annotations]
         ),
-        "hashes": {
-            name: entry.value for name, entry in metadata.hashes.items()
-        },
+        "hashes": {name: entry.value for name, entry in metadata.hashes.items()},
         "hash_verification": verify_metadata_hashes(metadata),
     }
 
 
 def summarize_slices(root: Path, spot_check: int = 100) -> dict[str, Any]:
     manifests = root / "manifests"
+    if not (manifests / "slices.parquet").is_file():
+        raise SatiError(f"no prepared slice manifests under {root}")
     slices = read_manifest(manifests / "slices.parquet", SLICES_SCHEMA).to_pylist()
     annotations = read_manifest(
         manifests / "slice_annotations.parquet",
@@ -277,11 +556,23 @@ def _find_results(path: Path) -> Path:
         path / "results" / "validation_results.parquet",
         path / "results" / "predictions.parquet",
         path / "validation_results.parquet",
+        path / "predictions.parquet",
     )
     for candidate in candidates:
         if candidate.is_file():
             return candidate
-    raise ValueError(f"no canonical result table under {path}")
+    raise SatiError(f"no canonical result table under {path}")
+
+
+def _find_lifecycle_manifest(run_root: Path) -> dict[str, Any] | None:
+    """Locate Honbu's ``manifest.json`` for standalone or augmenting results."""
+    candidates = (run_root / "manifest.json",)
+    if run_root.parent.name in {"eval", "infer"}:
+        candidates = (*candidates, run_root.parent.parent / "manifest.json")
+    for candidate in candidates:
+        if candidate.is_file():
+            return dict(Manifest.load(candidate.parent).data)
+    return None
 
 
 def summarize_results(path: Path) -> dict[str, Any]:
@@ -308,24 +599,17 @@ def summarize_results(path: Path) -> dict[str, Any]:
         for column in hash_columns
         if (present := sorted({row[column] for row in rows if row.get(column)}))
     }
-    # The one comparison that says whether this table came off the pyramid its
-    # checkpoint was trained on. Reported explicitly rather than left for a reader
-    # to spot by diffing two opaque digests.
     re_sliced = hashes_present.get("preprocessing_hash") != hashes_present.get(
         "effective_preprocessing_hash"
     )
     merge_strategies = sorted(
         {row["merge_strategy_name"] for row in rows if row.get("merge_strategy_name")}
     )
-    # how often class-agnostic matching actually collapsed a disagreement: a
-    # single-element list means the cluster agreed, so counting the longer ones
-    # is what makes the collapse visible rather than implied
     class_collapses = sum(
         1 for row in rows if row.get("merged_class_ids") and len(row["merged_class_ids"]) > 1
     )
     run_root = parquet.parent.parent if parquet.parent.name == "results" else parquet.parent
     metrics_path = run_root / "metrics" / "metrics.json"
-    lifecycle_path = run_root / "run_manifest.json"
     return {
         "path": str(parquet),
         "n_rows": len(rows),
@@ -337,106 +621,354 @@ def summarize_results(path: Path) -> dict[str, Any]:
         "re_sliced": re_sliced,
         "hash_verification": verify_metadata_hashes(metadata),
         "metrics": json.loads(metrics_path.read_text()) if metrics_path.is_file() else None,
-        "lifecycle": (
-            json.loads(lifecycle_path.read_text()) if lifecycle_path.is_file() else None
-        ),
+        "lifecycle": _find_lifecycle_manifest(run_root),
     }
 
 
-def summarize_model(path: Path) -> dict[str, Any]:
-    metadata_path = (
-        path / "checkpoint_metadata.json"
-        if path.is_dir()
-        else path.parent / "checkpoint_metadata.json"
-    )
-    if metadata_path.is_file():
-        metadata = read_checkpoint_metadata(metadata_path)
-        summary = {"checkpoint_metadata": metadata}
-        if path.is_file():
-            summary["checkpoint_hash"] = checkpoint_hash(path)
-        return summary
-    sidecar = path / "inference_config.yaml" if path.is_dir() else path.parent / "inference_config.yaml"
-    if sidecar.is_file():
-        return {"inference_config": yaml.safe_load(sidecar.read_text())}
-    raise ValueError(
+def summarize_checkpoint(path: Path) -> dict[str, Any]:
+    """Inspect a ``.pt`` checkpoint, training run directory, or export directory without torch."""
+    if not path.exists():
+        raise SatiError(f"checkpoint or run path does not exist: {path}")
+
+    if path.is_file():
+        metadata_path = path.parent / "checkpoint_metadata.json"
+        if metadata_path.is_file():
+            return {
+                "path": str(path),
+                "checkpoint_hash": checkpoint_hash(path),
+                "checkpoint_metadata": read_checkpoint_metadata(metadata_path),
+            }
+        sidecar = path.parent / "inference_config.yaml"
+        if sidecar.is_file():
+            return {
+                "path": str(path),
+                "inference_config": yaml.safe_load(sidecar.read_text()),
+            }
+        raise SatiError(
+            "no checkpoint_metadata.json or inference_config.yaml found; "
+            "inspect canonical SATI artifacts rather than loading checkpoint tensors"
+        )
+
+    # Directory: check training/export run manifest first, then direct metadata/sidecar.
+    manifest_path = path / "manifest.json"
+    if manifest_path.is_file():
+        manifest = Manifest.load(path)
+        artifacts = manifest.data.get("artifacts") or {}
+        best_rel = artifacts.get("best_checkpoint")
+        if best_rel:
+            best_path = Path(best_rel) if Path(best_rel).is_absolute() else (path / best_rel)
+            meta_path = best_path.parent / "checkpoint_metadata.json"
+            summary: dict[str, Any] = {
+                "run_dir": str(path),
+                "best_checkpoint": str(best_path),
+            }
+            recorded_hash = (manifest.data.get("hashes") or {}).get("checkpoint_hash")
+            if isinstance(recorded_hash, Mapping) and recorded_hash.get("value"):
+                summary["checkpoint_hash"] = recorded_hash["value"]
+            elif best_path.is_file():
+                summary["checkpoint_hash"] = checkpoint_hash(best_path)
+            if meta_path.is_file():
+                summary["checkpoint_metadata"] = read_checkpoint_metadata(meta_path)
+            return summary
+        inf_cfg_rel = artifacts.get("inference_config")
+        if inf_cfg_rel:
+            sidecar = (
+                Path(inf_cfg_rel) if Path(inf_cfg_rel).is_absolute() else (path / inf_cfg_rel)
+            )
+            if sidecar.is_file():
+                return {
+                    "run_dir": str(path),
+                    "inference_config": yaml.safe_load(sidecar.read_text()),
+                }
+
+    for meta_candidate in (
+        path / "checkpoint_metadata.json",
+        path / "checkpoints" / "checkpoint_metadata.json",
+    ):
+        if meta_candidate.is_file():
+            return {"checkpoint_metadata": read_checkpoint_metadata(meta_candidate)}
+
+    for sidecar_candidate in (
+        path / "inference_config.yaml",
+        path / "models" / "inference_config.yaml",
+    ):
+        if sidecar_candidate.is_file():
+            return {"inference_config": yaml.safe_load(sidecar_candidate.read_text())}
+
+    raise SatiError(
         "no checkpoint_metadata.json or inference_config.yaml found; "
         "inspect canonical SATI artifacts rather than loading checkpoint tensors"
     )
 
 
-def _load_resolved(path: Path) -> RootConfig:
-    candidate = path / "config" / "resolved.yaml" if path.is_dir() else path
-    return RootConfig.model_validate(yaml.safe_load(candidate.read_text()))
-
-
-@inspect_app.command("config")
-def inspect_config(
-    overrides: Annotated[
-        Optional[list[str]],
-        typer.Argument(help="Hydra overrides"),
-    ] = None,
-    config_dir: Annotated[
-        Optional[list[Path]],
-        typer.Option("--config-dir"),
-    ] = None,
-    config: Annotated[Optional[Path], typer.Option("--config")] = None,
-    resolved_config: Annotated[Optional[Path], typer.Option("--resolved-config")] = None,
-    command: Annotated[Optional[CommandName], typer.Option("--command")] = None,
-    fmt: OutputFormat = "text",
-) -> None:
-    selected_command: CommandName = command or "train"
-    if resolved_config is not None and command is None:
-        candidate = (
-            resolved_config / "config" / "resolved.yaml"
-            if resolved_config.is_dir()
-            else resolved_config
-        )
-        payload = yaml.safe_load(candidate.read_text())
-        selected_command = payload.get("runtime", {}).get("command")
-        if selected_command is None:
-            raise typer.BadParameter(
-                "resolved config is missing runtime.command",
-                param_hint="--resolved-config",
+def _to_compare_operand(
+    ref: str,
+    overrides: tuple[str, ...],
+    *,
+    extra: tuple[Path, ...],
+    composed: bool,
+) -> ConfigOperand:
+    if ref == DEFAULT_OPERAND:
+        return ConfigOperand(source="default", overrides=overrides, extra_dirs=extra, label=ref)
+    if ref == PACKAGED_OPERAND or ref.startswith(f"{PACKAGED_OPERAND}:"):
+        raw_name = ref.partition(":")[2] if ":" in ref else None
+        name = raw_name.removesuffix(".yaml") if raw_name is not None else None
+        if name is not None and not name.strip():
+            raise RefusalError(
+                f"{ref!r} names no packaged root; use {PACKAGED_OPERAND}:<name>"
             )
-    resolution = resolve_configuration(
-        overrides or (),
-        command=selected_command,
-        config_dirs=config_dir or (),
-        config_file=config,
-        resolved_config_file=resolved_config,
-        for_inspection=True,
+        return ConfigOperand(
+            source="packaged", config_name=name, overrides=overrides, label=ref
+        )
+    if ref.startswith("@"):
+        raise RefusalError(
+            f"unknown operand designator {ref!r}; use {DEFAULT_OPERAND}, "
+            f"{PACKAGED_OPERAND}, or {PACKAGED_OPERAND}:<name>"
+        )
+    path = Path(ref)
+    if _is_run_dir(path.resolve()):
+        return ConfigOperand(
+            source="composed" if composed else "resolved",
+            reference=path,
+            overrides=overrides,
+            label=ref,
+        )
+    try:
+        located = resolve_positional_config(
+            ref, project=SATI_PROJECT, extra_dirs=extra, reject_run_dir=False
+        )
+    except RefusalError as exc:
+        if ref in {"default", "packaged"}:
+            raise RefusalError(f"{exc}\nDid you mean @{ref}?") from None
+        raise
+    return ConfigOperand(
+        source="file",
+        reference=located,
+        overrides=overrides,
+        extra_dirs=extra,
+        label=ref,
     )
-    _emit(summarize_config(resolution.config), fmt, "inspect config")
 
 
-@inspect_app.command("config-compare")
-def inspect_config_compare(
-    left: Path,
-    right: Path,
+@inspect_app.command("config", context_settings=HYDRA_CONTEXT_SETTINGS)
+def inspect_config(
+    ctx: typer.Context,
+    config: ConfigOpt = None,
+    resolved: ResolvedOpt = None,
+    config_dir: ConfigDirsOpt = None,
+    command: Annotated[
+        CommandName | None,
+        typer.Option("--command", help="Command context for command-scoped hashes and targets."),
+    ] = None,
     fmt: OutputFormat = "text",
 ) -> None:
-    _emit(
-        summarize_config_compare(_load_resolved(left), _load_resolved(right)),
-        fmt,
-        "inspect config-compare",
-    )
+    """Resolve and summarize a configuration without touching datasets or disk."""
+    with _refusal_context(fmt):
+        split = split_dash_rule(ctx.args)
+        if len(split.positionals) > 1:
+            raise RefusalError(
+                f"expected at most one positional config; got {', '.join(split.positionals)}"
+            )
+        positional_path: Path | None = None
+        if split.positionals:
+            if config is not None:
+                raise RefusalError("positional [CONFIG] and -c/--config are mutually exclusive")
+            positional_path = resolve_positional_config(
+                split.positionals[0],
+                project=SATI_PROJECT,
+                extra_dirs=config_dir or (),
+            )
+
+        selected_command: CommandName = command or "train"
+        if resolved is not None and command is None:
+            inferred = _infer_run_command(resolved)
+            if inferred is not None:
+                selected_command = inferred
+
+        cmd_spec = COMMAND_REGISTRY.get(selected_command)
+        source, ref = select_config_source(
+            config=positional_path or config,
+            resolved=resolved,
+            accepted=cmd_spec.config_sources,
+        )
+        assert source is not None
+        loaded = load_config(
+            source,
+            ref,
+            overrides=split.overrides,
+            extra_dirs=config_dir or (),
+            project=SATI_PROJECT,
+            command=cmd_spec,
+        )
+        try:
+            res = honbu_resolve(
+                loaded.composed,
+                command=cmd_spec,
+                project=SATI_PROJECT,
+                replay=loaded.replay,
+                overrides=loaded.overrides,
+            )
+        except TemplateError:
+            if selected_command not in {"prepare", "convert"}:
+                raise
+            # Dataset-derived prepared_dataset_id is deferred during read-only inspection.
+            targetless = CommandSpec(
+                name=cmd_spec.name,
+                target=None,
+                hashes=cmd_spec.hashes,
+                config_sources=cmd_spec.config_sources,
+            )
+            res = honbu_resolve(
+                loaded.composed,
+                command=targetless,
+                project=SATI_PROJECT,
+                replay=loaded.replay,
+                overrides=loaded.overrides,
+            )
+        _emit(summarize_config(res), fmt, "inspect config")
+
+
+@inspect_app.command("config-compare", context_settings=HYDRA_CONTEXT_SETTINGS)
+def inspect_config_compare(
+    ctx: typer.Context,
+    operands: Annotated[
+        list[str],
+        typer.Argument(
+            help=(
+                "Two or more operands: @default, @packaged, @packaged:<name>, a run "
+                "directory, or a config name/path; key=value overrides apply to the "
+                "operand they follow."
+            ),
+            show_default=False,
+        ),
+    ],
+    level: Annotated[
+        ComparisonLevel,
+        typer.Option("--level", help="literal | authored | behavioral | by_hash"),
+    ] = "behavioral",
+    command: Annotated[
+        CommandName | None,
+        typer.Option("--command", help="Command slug for command-scoped hashes at by_hash."),
+    ] = None,
+    composed: Annotated[
+        bool,
+        typer.Option("--composed", help="Read composed.yaml instead of resolved.yaml for run dirs."),
+    ] = False,
+    config_dir: ConfigDirsOpt = None,
+    fmt: OutputFormat = "text",
+) -> None:
+    """N-way schema- and hash-aware configuration comparison."""
+    with _refusal_context(fmt):
+        tokens = [*operands, *ctx.args]
+        split_dash_rule(tokens)
+        groups: list[tuple[str, list[str]]] = []
+        for token in tokens:
+            if "=" in token or token.startswith("~"):
+                if not groups:
+                    raise RefusalError(
+                        f"override {token!r} precedes every operand; overrides "
+                        "apply to the operand they follow"
+                    )
+                groups[-1][1].append(token)
+            else:
+                groups.append((token, []))
+        if len(groups) < 2:
+            raise RefusalError("configuration comparison needs at least two operands")
+        for _, group_overrides in groups:
+            validate_override_tokens(group_overrides)
+
+        extra = tuple(config_dir or ())
+        resolved_operands = tuple(
+            _to_compare_operand(ref, tuple(ovr), extra=extra, composed=composed)
+            for ref, ovr in groups
+        )
+        comparison = summarize_config_compare(
+            resolved_operands,
+            level=level,
+            command=command,
+        )
+        if fmt == "json":
+            typer.echo(json.dumps(comparison_to_dict(comparison), indent=2, default=str))
+        else:
+            typer.echo(render_comparison(comparison))
+
+
+@inspect_app.command("config-drift", context_settings=HYDRA_CONTEXT_SETTINGS)
+def inspect_config_drift(
+    ctx: typer.Context,
+    config: ConfigOpt = None,
+    scope: Annotated[
+        list[str] | None,
+        typer.Option("--scope", help="Filter file-level drift to materialization scope(s)."),
+    ] = None,
+    config_dir: ConfigDirsOpt = None,
+    level: Annotated[
+        ComparisonLevel,
+        typer.Option("--level", help="Semantic diff level: literal, authored, behavioral, by_hash."),
+    ] = "authored",
+    command: Annotated[
+        CommandName | None,
+        typer.Option("--command", help="Command slug for command-scoped hashes at by_hash."),
+    ] = None,
+    fmt: OutputFormat = "text",
+) -> None:
+    """Audit local ./configs (including rendering/style.toml) against packaged defaults."""
+    with _refusal_context(fmt):
+        split = split_dash_rule(ctx.args)
+        if len(split.positionals) > 1:
+            raise RefusalError(
+                f"expected at most one positional config; got {', '.join(split.positionals)}"
+            )
+        config_token = split.positionals[0] if split.positionals else None
+        if config is not None and config_token is not None:
+            raise RefusalError("positional [CONFIG] and -c/--config are mutually exclusive")
+        extra = tuple(config_dir or ())
+        local_root = extra[0] if extra else Path("configs")
+        file_drift, semantic = summarize_config_drift(
+            local_root,
+            config_token=config_token,
+            config_file=config,
+            scopes=tuple(scope or ()),
+            extra_dirs=extra,
+            overrides=split.overrides,
+            level=level,
+            command=command,
+        )
+        if fmt == "json":
+            payload = {
+                "file_drift": file_drift_to_dict(file_drift),
+                "semantic_diff": comparison_to_dict(semantic),
+            }
+            typer.echo(json.dumps(payload, indent=2, default=str))
+        else:
+            typer.echo(render_file_drift(file_drift))
+            typer.echo("")
+            typer.echo(render_comparison(semantic))
 
 
 @inspect_app.command("dataset")
 def inspect_dataset(path: Path, fmt: OutputFormat = "text") -> None:
-    _emit(summarize_dataset(path), fmt, "inspect dataset")
+    """Summarize canonical dataset manifests and verify hashes."""
+    with _refusal_context(fmt):
+        _emit(summarize_dataset(path), fmt, "inspect dataset")
 
 
 @inspect_app.command("slices")
 def inspect_slices(path: Path, fmt: OutputFormat = "text") -> None:
-    _emit(summarize_slices(path), fmt, "inspect slices")
+    """Summarize prepared slices, drop gates, and YOLO tree."""
+    with _refusal_context(fmt):
+        _emit(summarize_slices(path), fmt, "inspect slices")
 
 
 @inspect_app.command("results")
 def inspect_results(path: Path, fmt: OutputFormat = "text") -> None:
-    _emit(summarize_results(path), fmt, "inspect results")
+    """Summarize canonical results Parquet tables, hashes, metrics, and manifest state."""
+    with _refusal_context(fmt):
+        _emit(summarize_results(path), fmt, "inspect results")
 
 
-@inspect_app.command("model")
-def inspect_model(path: Path, fmt: OutputFormat = "text") -> None:
-    _emit(summarize_model(path), fmt, "inspect model")
+@inspect_app.command("checkpoint")
+def inspect_checkpoint(path: Path, fmt: OutputFormat = "text") -> None:
+    """Inspect a .pt checkpoint, training run directory, or export directory without torch."""
+    with _refusal_context(fmt):
+        _emit(summarize_checkpoint(path), fmt, "inspect checkpoint")

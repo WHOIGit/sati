@@ -37,15 +37,17 @@ SHALL not use this initialization block.
 - **THEN** its stable asset name contributes to `config_hash`
 
 ### Requirement: Stock materialized training
-`sati train` SHALL use `data.prepared.uri`, verify prepared identities,
-initialize according to structured model policy, and pass resolved
-model/training/runtime values plus the configured augmentation knobs to
-Ultralytics. Augmentation SHALL be deactivated by default; the system SHALL
-never forward a knob whose value is null.
+`sati train [CONFIG]` SHALL run as a Honbu `produce` command with declared
+steps `gate` (`restart`), `fit` (`continue`), `metrics` (`restart`), and
+`figures` (`restart`, inapplicable when disabled), verifying prepared
+identities, registering `best_checkpoint` and `last_checkpoint`, recording live
+`best` and `progress`, completing `checkpoint_hash` and optional
+`init_checkpoint_hash`, and deactivating Ultralytics augmentation by default.
 
 #### Scenario: Default seed
 - **WHEN** no seed override is authored
-- **THEN** `runtime.seed` is passed and recorded
+- **THEN** `runtime.seed` is passed and recorded in `manifest.json` and
+  `config/resolved.yaml`
 
 #### Scenario: Default augmentation
 - **WHEN** no augmentation is authored
@@ -65,13 +67,15 @@ non-contract debugging material.
 - **THEN** it remains isolated under the backend directory
 
 ### Requirement: Current training location
-Ultralytics SHALL train under
-`<training_outputs.dir>/backend/ultralytics/`; canonical artifacts SHALL be
-exposed through `checkpoints/`, `metrics/`, and `figures/ultralytics/`.
+Ultralytics SHALL train under `<training_outputs.dir>/backend/ultralytics/`;
+canonical artifacts SHALL be exposed through `manifest.json`, `config/`,
+`checkpoints/`, `metrics/`, and `figures/ultralytics/`.
 
 #### Scenario: Training completes
 - **WHEN** training succeeds
-- **THEN** no public `<run>/train/weights/best.pt` contract is created
+- **THEN** `manifest.json` reaches `completed` with `best_checkpoint` and
+  `last_checkpoint` registered and no public `<run>/train/weights/best.pt`
+  contract is created
 
 ### Requirement: Canonical checkpoint artifacts
 Training SHALL embed the portable contract into best and last checkpoints,

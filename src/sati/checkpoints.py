@@ -11,7 +11,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
-from sati.config_schemas import RootConfig
+from sati.config_schemas import CommandName, RootConfig
 from sati.errors import PreprocessingOverrideRefused
 from sati.hashing import (
     checkpoint_hash,
@@ -51,12 +51,13 @@ def build_inference_contract(
     cfg: RootConfig,
     *,
     class_mapping: dict[int, str],
+    command: CommandName = "train",
 ) -> InferenceContract:
     return InferenceContract(
         schema_version=2,
         sati_version="0.1.0",
         source_run_id=cfg.runtime.run_id,
-        config_hash=config_hash(cfg),
+        config_hash=config_hash(cfg, command),
         model={
             "architecture": cfg.model.architecture.model_dump(mode="json"),
             "num_classes": cfg.model.num_classes,
@@ -139,6 +140,7 @@ def apply_inference_contract(
     checkpoint: Path | str,
     *,
     pin_geometry: bool = False,
+    command: CommandName | None = None,
 ) -> InferenceContract:
     """Reconstruct checkpoint-pinned model/preprocessing fields.
 
@@ -203,9 +205,10 @@ def apply_inference_contract(
             )
         cfg.slicing = contract_slicing
 
-    digest = calculate_config_hash(cfg)
-    cfg.runtime.config_hash = digest
-    cfg.runtime.config_id = config_id(digest)
+    if command is not None:
+        digest = calculate_config_hash(cfg, command)
+        cfg.runtime.config_hash = digest
+        cfg.runtime.config_id = config_id(digest)
     return contract
 
 
