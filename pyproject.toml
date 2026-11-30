@@ -23,7 +23,8 @@ dependencies = [
     "shapely>=2.0",
     "opencv-python>=4.9",
     "PyYAML>=6",
-    "coolname>=5"
+    "coolname>=5",
+    "pycocotools>=2.0.8",
 ]
 
 [project.optional-dependencies]

@@ -12,7 +12,11 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict
 
 from sati.config_schemas import CommandName, RootConfig
-from sati.errors import PreprocessingOverrideRefused
+from sati.errors import (
+    CheckpointContractError,
+    MissingDependencyError,
+    PreprocessingOverrideRefused,
+)
 from sati.hashing import (
     checkpoint_hash,
     class_mapping_hash,
@@ -94,7 +98,7 @@ def _torch():
     try:
         import torch
     except ImportError as error:  # pragma: no cover - optional dependency boundary
-        raise RuntimeError(
+        raise MissingDependencyError(
             "checkpoint finalization requires torch; install sati[ultralytics]"
         ) from error
     return torch
@@ -104,7 +108,7 @@ def embed_inference_contract(path: Path, contract: InferenceContract) -> None:
     torch = _torch()
     payload = torch.load(path, map_location="cpu", weights_only=False)
     if not isinstance(payload, dict):
-        raise ValueError("Ultralytics checkpoint root must be a mapping")
+        raise CheckpointContractError("Ultralytics checkpoint root must be a mapping")
     payload[CONTRACT_KEY] = contract.model_dump(mode="json")
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     torch.save(payload, temporary)
@@ -115,7 +119,7 @@ def extract_inference_contract(path: Path | str) -> InferenceContract:
     torch = _torch()
     payload = torch.load(Path(path), map_location="cpu", weights_only=False)
     if not isinstance(payload, dict) or CONTRACT_KEY not in payload:
-        raise ValueError(
+        raise CheckpointContractError(
             "checkpoint lacks sati_inference_contract; produce a new canonical SATI checkpoint"
         )
     return InferenceContract.model_validate(payload[CONTRACT_KEY])
@@ -173,14 +177,16 @@ def apply_inference_contract(
         imgsz=int(contract.model["imgsz"]),
     )
     if model_config_hash(contract_model) != contract.hashes["model_config_hash"]:
-        raise ValueError("checkpoint model_config_hash failed verification")
+        raise CheckpointContractError("checkpoint model_config_hash failed verification")
     if preprocessing_hash(contract_slicing) != contract.hashes["preprocessing_hash"]:
-        raise ValueError("checkpoint preprocessing_hash failed verification")
+        raise CheckpointContractError("checkpoint preprocessing_hash failed verification")
 
     # ``cfg.task`` is never restored from the contract, so this stays a genuine
     # compatibility check on the run's own task rather than a self-comparison.
     if target_schema_hash(cfg) != contract.hashes["target_schema_hash"]:
-        raise ValueError("checkpoint target_schema_hash is incompatible with this SATI task")
+        raise CheckpointContractError(
+            "checkpoint target_schema_hash is incompatible with this SATI task"
+        )
 
     for name in PINNED_SLICING_FIELDS:
         resolved, pinned = getattr(cfg.slicing, name), getattr(contract_slicing, name)

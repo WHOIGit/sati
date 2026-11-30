@@ -325,3 +325,44 @@ def test_prediction_is_recorded_in_the_resolved_artifact(tmp_path):
     doc = yaml.safe_load((root / "config" / "resolved.yaml").read_text())
     assert doc["prediction"] == {"iou": 0.7, "agnostic_nms": False}
     assert "prediction" in (root / "config" / "composed.yaml").read_text()
+
+
+def test_dataset_hash_numeric_class_indices_and_class_mapping_key_normalization():
+    fullframes = [
+        {
+            "fullframe_id": "f1",
+            "source_uri": "/elsewhere/image.png",
+            "dataset_split": "training",
+            "fullres_wh": [100, 80],
+            "color_mode": "RGB",
+        }
+    ]
+    annotations = [
+        {
+            "fullframe_id": "f1",
+            "ann_id": 7,
+            "class_id": 0,
+            "bbox_xyxy": [1.0, 2.0, 10.0, 20.0],
+        }
+    ]
+    ascending = {0: "ring", 1: "spiral", 10: "star"}
+    reversed_order = {10: "star", 1: "spiral", 0: "ring"}
+    string_keyed_ascending = {"0": "ring", "1": "spiral", "10": "star"}
+    string_keyed_reversed = {"10": "star", "1": "spiral", "0": "ring"}
+
+    # class_mapping_hash normalizes str vs int keys while preserving ordered items (§4.5).
+    assert class_mapping_hash(ascending) == class_mapping_hash(string_keyed_ascending)
+    assert class_mapping_hash({0: "ring", 1: "spiral"}) != class_mapping_hash(
+        {1: "spiral", 0: "ring"}
+    )
+
+    # dataset_hash sorts class_indices numerically so int/str keys and order agree.
+    assert dataset_hash_full_source(fullframes, annotations, ascending) == (
+        dataset_hash_full_source(fullframes, annotations, reversed_order)
+    )
+    assert dataset_hash(fullframes, annotations, ascending) == dataset_hash(
+        fullframes, annotations, string_keyed_reversed
+    )
+    assert dataset_hash_full_source(fullframes, annotations, string_keyed_reversed)[
+        "class_indices"
+    ] == [0, 1, 10]

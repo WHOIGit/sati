@@ -23,7 +23,7 @@ Owns all `synth_dataset_builder.*` modules. Target layout per DESIGN-DOC-SYNTH Â
 
 ## Verification
 
-(none yet â€” update when the test suite exists)
+- `nix develop -c .venv/bin/python -m pytest tests/test_synth_cli.py` (minimal `sati-synth` CLI smoke & zero `sati.*` import guard).
 
 ## Child DOX Index
 

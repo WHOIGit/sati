@@ -171,7 +171,7 @@ def class_mapping_hash_full_source(class_mapping: Mapping[int, str]) -> dict[str
     return {
         "version": CLASS_MAPPING_HASH_VERSION,
         "classes": [
-            {"index": int(index), "name": name}
+            {"index": int(index), "name": str(name)}
             for index, name in class_mapping.items()
         ],
     }
@@ -324,7 +324,7 @@ def dataset_hash_full_source(
         "version": DATASET_HASH_VERSION,
         "fullframes": canonical_frames,
         "annotations": canonical_annotations,
-        "class_indices": list(class_mapping),
+        "class_indices": sorted(int(k) for k in class_mapping),
     }
 
 

@@ -21,11 +21,18 @@ from sati.backends import BackendTrainingArtifacts, SliceDetection
 from sati.checkpoints import InferenceContract
 from sati.cli import app
 from sati.config_loader import resolve_configuration
-from sati.errors import PreprocessingOverrideRefused, SatiError
+from sati.errors import (
+    CheckpointContractError,
+    MissingDependencyError,
+    PreprocessingOverrideRefused,
+    SatiError,
+)
 from sati.hashing import (
     checkpoint_hash,
     class_mapping_hash,
     class_mapping_hash_full_source,
+    config_hash,
+    model_config_hash,
     preprocessing_hash,
 )
 from sati.io import IngestError
@@ -47,6 +54,8 @@ runner = CliRunner()
         IngestError("COCO source not found"),
         TrainRefusedError("no prepared dataset"),
         PreprocessingOverrideRefused("nominal_slice_size", 512, 640),
+        CheckpointContractError("checkpoint lacks sati_inference_contract"),
+        MissingDependencyError("pycocotools is required"),
         SatiError("generic domain refusal"),
     ],
 )
@@ -64,7 +73,15 @@ def test_sati_and_honbu_errors_exit_cleanly_with_code_1(monkeypatch, capsys, err
 
 def test_all_user_facing_errors_share_honbu_base():
     assert issubclass(SatiError, HonbuError)
-    for cls in (IngestError, TrainRefusedError, PreprocessingOverrideRefused):
+    assert issubclass(CheckpointContractError, ValueError)
+    assert issubclass(MissingDependencyError, RuntimeError)
+    for cls in (
+        IngestError,
+        TrainRefusedError,
+        PreprocessingOverrideRefused,
+        CheckpointContractError,
+        MissingDependencyError,
+    ):
         assert issubclass(cls, SatiError)
         assert issubclass(cls, HonbuError)
 
@@ -190,10 +207,12 @@ class _FakeCliBackend:
 
     def __init__(self, tmp_path: Path):
         self.tmp_path = tmp_path
+        self.train_calls = 0
         self.loaded: list[Path] = []
         self.exported: list[tuple[Path, str]] = []
 
     def train(self, data_yaml, cfg, *, resume_from=None):
+        self.train_calls += 1
         root = cfg.training_outputs.backend.dir / "ultralytics"
         weights = root / "weights"
         weights.mkdir(parents=True, exist_ok=True)
@@ -602,3 +621,320 @@ def test_sati_init_minimal_all_dry_run_clobber_and_from(tmp_path):
     assert (dest_all / "rendering" / "style.toml").is_file()
     assert not (dest_all / "AGENTS.md").exists()
     assert not (dest_all / "__init__.py").exists()
+
+
+# --------------------------------------------------------------------------- #
+# Step 3 regressions: convert safety, resolved.yaml, hashes, resume, presets
+# --------------------------------------------------------------------------- #
+
+
+def test_convert_output_with_spaces_and_unsafe_target_refusals(tmp_path, monkeypatch):
+    src_dir = tmp_path / "source_data"
+    src_dir.mkdir()
+    annotations = _write_tiny_coco(src_dir)
+    work_dir = tmp_path / "workspace" / "nested"
+    work_dir.mkdir(parents=True)
+    fake_home = tmp_path / "fake_home"
+    fake_home.mkdir()
+    monkeypatch.chdir(work_dir)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    base_args = [
+        f"data.source.uri={annotations}",
+        "model.num_classes=2",
+        f"output_root={work_dir / 'runs'}",
+    ]
+
+    # Spaces, commas, and '=' in --output must not break Hydra override parsing.
+    spaced_out = tmp_path / "my converted, out=1"
+    ok = runner.invoke(
+        app,
+        ["convert", *base_args, "--output", str(spaced_out), "--to", "manifests"],
+    )
+    assert ok.exit_code == 0, ok.output
+    assert (spaced_out / "manifests" / "fullframes.parquet").is_file()
+    composed = yaml.safe_load((spaced_out / "config" / "composed.yaml").read_text())
+    assert composed["prepare_outputs"]["dir"] == str(spaced_out.resolve())
+    assert composed["prepare_outputs"]["dir_template"] is None
+
+    # Re-clobbering a genuine prior SATI output outside output_root succeeds.
+    reclobber = runner.invoke(
+        app,
+        ["convert", *base_args, "--output", str(spaced_out), "--to", "manifests", "--clobber"],
+    )
+    assert reclobber.exit_code == 0, reclobber.output
+
+    # Unsafe targets are refused cleanly with exit code 1.
+    for unsafe in (
+        Path(tmp_path.anchor),
+        fake_home,
+        work_dir,
+        work_dir.parent,
+        src_dir,
+    ):
+        res = runner.invoke(
+            app,
+            ["convert", *base_args, "--output", str(unsafe), "--to", "manifests"],
+        )
+        assert res.exit_code == 1, f"expected refusal for {unsafe}, got: {res.output}"
+
+    # --clobber on a non-empty non-SATI directory outside output_root refuses and preserves files.
+    non_sati = tmp_path / "precious_notes"
+    non_sati.mkdir()
+    keep = non_sati / "notes.txt"
+    keep.write_text("do not delete")
+    refused = runner.invoke(
+        app,
+        ["convert", *base_args, "--output", str(non_sati), "--to", "manifests", "--clobber"],
+    )
+    assert refused.exit_code == 1
+    assert keep.read_text() == "do not delete"
+
+
+def test_augmenting_eval_accepts_resolved_yaml_and_writes_portable_paths(tmp_path, monkeypatch):
+    run_dir, _, _, _ = _create_prepared_and_trained_run(tmp_path, monkeypatch)
+    resolved_yaml = run_dir / "config" / "resolved.yaml"
+
+    res = runner.invoke(app, ["eval", str(resolved_yaml)])
+    assert res.exit_code == 0, res.output
+    assert (run_dir / "eval" / "eval" / "results" / "validation_results.parquet").is_file()
+
+    aug_resolved = yaml.safe_load((run_dir / "config" / "2" / "resolved.yaml").read_text())
+    assert aug_resolved["eval_outputs"]["dir"] == "eval/eval"
+    assert aug_resolved["eval_outputs"]["results"]["dir"] == "results"
+    assert aug_resolved["eval_outputs"]["metrics"]["dir"] == "metrics"
+
+
+def test_resliced_eval_and_infer_preprocessing_hash_provenance_agreement(tmp_path, monkeypatch):
+    run_dir, prepared_dir, _, _ = _create_prepared_and_trained_run(tmp_path, monkeypatch)
+    train_manifest = Manifest.load(run_dir)
+    best_ckpt = (run_dir / train_manifest.data["artifacts"]["best_checkpoint"]).resolve()
+    trained_prep_hash = train_manifest.data["hashes"]["preprocessing_hash"]["value"]
+
+    standalone_root = tmp_path / "standalone_resliced"
+
+    # 1. Standalone re-sliced eval
+    r_eval = runner.invoke(
+        app,
+        [
+            "eval",
+            "--checkpoint",
+            str(best_ckpt),
+            f"data.prepared.uri={prepared_dir}",
+            "slicing.nominal_slice_size=128",
+            "slicing.overlap_ratio=0.4",
+            "slicing.size_gate_px=4",
+            "slicing.min_area_ratio=0.2",
+            f"output_root={standalone_root}",
+            "eval_outputs.dir=eval_resliced",
+            "eval_outputs.dir_template=null",
+        ],
+    )
+    assert r_eval.exit_code == 0, r_eval.output
+    eval_dir = standalone_root / "eval_resliced"
+    eval_prep_artifact = json.loads(
+        (eval_dir / "config" / "hashes" / "preprocessing_hash.json").read_text()
+    )
+    eval_eff_artifact = json.loads(
+        (eval_dir / "config" / "hashes" / "effective_preprocessing_hash.json").read_text()
+    )
+    eval_manifest = Manifest.load(eval_dir).data
+    eval_meta = json.loads((eval_dir / "results" / "_metadata.json").read_text())
+    eval_rows = read_manifest(
+        eval_dir / "results" / "validation_results.parquet", VALIDATION_RESULTS_SCHEMA
+    ).to_pylist()
+
+    assert eval_prep_artifact["value"] == trained_prep_hash
+    assert eval_prep_artifact["provenance"] == "checkpoint_contract"
+    assert eval_eff_artifact["value"] != trained_prep_hash
+    assert eval_manifest["hashes"]["preprocessing_hash"]["value"] == trained_prep_hash
+    assert eval_manifest["hashes"]["preprocessing_hash"]["provenance"] == "checkpoint_contract"
+    assert (
+        eval_manifest["hashes"]["effective_preprocessing_hash"]["value"]
+        == eval_eff_artifact["value"]
+    )
+    assert eval_meta["hashes"]["preprocessing_hash"]["value"] == trained_prep_hash
+    assert (
+        eval_meta["hashes"]["effective_preprocessing_hash"]["value"]
+        == eval_eff_artifact["value"]
+    )
+    assert {r["preprocessing_hash"] for r in eval_rows} == {trained_prep_hash}
+    assert {r["effective_preprocessing_hash"] for r in eval_rows} == {eval_eff_artifact["value"]}
+
+    # 2. Standalone re-sliced infer
+    imgs = tmp_path / "reslice_imgs"
+    imgs.mkdir()
+    cv2.imwrite(str(imgs / "frame1.png"), np.zeros((140, 180, 3), np.uint8))
+    r_infer = runner.invoke(
+        app,
+        [
+            "infer",
+            "--checkpoint",
+            str(best_ckpt),
+            "--input",
+            str(imgs),
+            "slicing.nominal_slice_size=128",
+            "slicing.overlap_ratio=0.4",
+            "rendering.enabled=false",
+            f"output_root={standalone_root}",
+            "infer_outputs.dir=infer_resliced",
+            "infer_outputs.dir_template=null",
+        ],
+    )
+    assert r_infer.exit_code == 0, r_infer.output
+    infer_dir = standalone_root / "infer_resliced"
+    infer_prep_artifact = json.loads(
+        (infer_dir / "config" / "hashes" / "preprocessing_hash.json").read_text()
+    )
+    infer_eff_artifact = json.loads(
+        (infer_dir / "config" / "hashes" / "effective_preprocessing_hash.json").read_text()
+    )
+    infer_manifest = Manifest.load(infer_dir).data
+    infer_meta = json.loads((infer_dir / "results" / "_metadata.json").read_text())
+    infer_rows = read_manifest(
+        infer_dir / "results" / "predictions.parquet", VALIDATION_RESULTS_SCHEMA
+    ).to_pylist()
+
+    assert infer_prep_artifact["value"] == trained_prep_hash
+    assert infer_prep_artifact["provenance"] == "checkpoint_contract"
+    assert infer_eff_artifact["value"] == eval_eff_artifact["value"]
+    assert infer_manifest["hashes"]["preprocessing_hash"]["value"] == trained_prep_hash
+    assert infer_manifest["hashes"]["preprocessing_hash"]["provenance"] == "checkpoint_contract"
+    assert infer_meta["hashes"]["preprocessing_hash"]["value"] == trained_prep_hash
+    assert (
+        infer_meta["hashes"]["effective_preprocessing_hash"]["value"]
+        == infer_eff_artifact["value"]
+    )
+    assert {r["preprocessing_hash"] for r in infer_rows} == {trained_prep_hash}
+    assert {r["effective_preprocessing_hash"] for r in infer_rows} == {infer_eff_artifact["value"]}
+
+    # 3. Augmenting re-sliced eval writes checkpoint_contract into config/2/hashes/
+    r_aug = runner.invoke(
+        app,
+        [
+            "eval",
+            str(run_dir),
+            "--name",
+            "resliced",
+            "slicing.overlap_ratio=0.4",
+        ],
+    )
+    assert r_aug.exit_code == 0, r_aug.output
+    aug_prep_artifact = json.loads(
+        (run_dir / "config" / "2" / "hashes" / "preprocessing_hash.json").read_text()
+    )
+    aug_eff_artifact = json.loads(
+        (run_dir / "config" / "2" / "hashes" / "effective_preprocessing_hash.json").read_text()
+    )
+    aug_meta = json.loads(
+        (run_dir / "eval" / "resliced" / "results" / "_metadata.json").read_text()
+    )
+    assert aug_prep_artifact["value"] == trained_prep_hash
+    assert aug_prep_artifact["provenance"] == "checkpoint_contract"
+    assert aug_eff_artifact["value"] == eval_eff_artifact["value"]
+    assert aug_meta["hashes"]["preprocessing_hash"]["value"] == trained_prep_hash
+
+
+def test_deterministic_train_resume_without_resolved_and_timestamped_hint(tmp_path, monkeypatch):
+    from sati import train as train_mod
+
+    _, prepared_dir, backend, _ = _create_prepared_and_trained_run(tmp_path, monkeypatch)
+    annotations = tmp_path / "annotations.json"
+
+    real_normalize = train_mod.normalize_epoch_metrics
+    fail_once = [True]
+
+    def _flaky_normalize(native_csv, destination):
+        if fail_once[0]:
+            fail_once[0] = False
+            raise RuntimeError("simulated metrics crash")
+        return real_normalize(native_csv, destination)
+
+    monkeypatch.setattr(train_mod, "normalize_epoch_metrics", _flaky_normalize)
+
+    det_args = [
+        "train",
+        f"data.source.uri={annotations}",
+        f"data.prepared.uri={prepared_dir}",
+        "model.num_classes=2",
+        "slicing.nominal_slice_size=128",
+        "slicing.size_gate_px=4",
+        "slicing.min_area_ratio=0.2",
+        f"output_root={tmp_path / 'runs'}",
+        "training_outputs.dir=det_resume_run",
+        "training_outputs.dir_template=null",
+    ]
+    calls_before = backend.train_calls
+    first = runner.invoke(app, det_args)
+    assert first.exit_code != 0
+    det_dir = tmp_path / "runs" / "det_resume_run"
+    assert Manifest.load(det_dir).state == "failed"
+    assert backend.train_calls == calls_before + 1
+
+    # Resume deterministic target WITHOUT --resolved: skips completed fit and finishes cleanly.
+    resumed = runner.invoke(app, ["train", "--resume", *det_args[1:]])
+    assert resumed.exit_code == 0, resumed.output
+    assert Manifest.load(det_dir).state == "completed"
+    assert backend.train_calls == calls_before + 1
+    assert not (det_dir / "config" / "2").exists()
+
+    # Timestamped / random-id target without --resolved fails with actionable hint.
+    ts_resumed = runner.invoke(
+        app,
+        [
+            "train",
+            "--resume",
+            f"data.source.uri={annotations}",
+            f"data.prepared.uri={prepared_dir}",
+            "model.num_classes=2",
+            "slicing.nominal_slice_size=128",
+            "slicing.size_gate_px=4",
+            "slicing.min_area_ratio=0.2",
+            f"output_root={tmp_path / 'runs'}",
+        ],
+    )
+    assert ts_resumed.exit_code == 1
+    assert "--resolved <run_dir> --resume" in ts_resumed.output
+
+
+def test_checkpoint_contract_error_exits_cleanly_with_code_1_in_cli(tmp_path, monkeypatch):
+    bad_ckpt = tmp_path / "bad.pt"
+    bad_ckpt.write_bytes(b"not-a-sati-checkpoint")
+    img = tmp_path / "img.png"
+    cv2.imwrite(str(img), np.zeros((64, 64, 3), np.uint8))
+
+    def _raise_missing_contract(_path):
+        raise CheckpointContractError("checkpoint lacks sati_inference_contract")
+
+    monkeypatch.setattr(checkpoints_mod, "extract_inference_contract", _raise_missing_contract)
+    res = runner.invoke(
+        app,
+        ["infer", "--checkpoint", str(bad_ckpt), "--input", str(img)],
+    )
+    assert res.exit_code == 1
+    assert "sati_inference_contract" in res.output
+
+
+def test_model_presets_yolo26s_and_yolo26m_compose(tmp_path):
+    hashes = {}
+    for preset in ("yolo26n", "yolo26s", "yolo26m"):
+        _, res, _ = resolve_configuration(
+            [
+                "data.source.uri=unused.json",
+                f"model={preset}",
+                "model.num_classes=2",
+            ],
+            command="train",
+            base_dir=tmp_path,
+            for_inspection=True,
+        )
+        cfg = res.config
+        assert cfg.model.architecture.source == "ultralytics"
+        assert cfg.model.architecture.name == preset
+        assert cfg.model.weights.source == "library"
+        assert cfg.model.weights.uri == f"{preset}.pt"
+        assert cfg.model.weights.library_name == f"{preset}.pt"
+        hashes[preset] = (model_config_hash(cfg.model), config_hash(cfg, "train"))
+
+    assert len({pair[0] for pair in hashes.values()}) == 3
+    assert len({pair[1] for pair in hashes.values()}) == 3

@@ -23,6 +23,7 @@ import numpy as np
 
 from sati.backends import Backend, UltralyticsBackend
 from sati.config_schemas import RootConfig
+from sati.errors import MissingDependencyError
 
 if TYPE_CHECKING:
     from sati.checkpoints import InferenceContract
@@ -76,8 +77,13 @@ def coco_map_scores(
     ``COCOeval.summarize()``, because ``summarize()`` hard-wires its AP lines
     to ``maxDets=100``.
     """
-    from pycocotools.coco import COCO
-    from pycocotools.cocoeval import COCOeval
+    try:
+        from pycocotools.coco import COCO
+        from pycocotools.cocoeval import COCOeval
+    except ImportError as exc:
+        raise MissingDependencyError(
+            "COCO mAP scoring requires pycocotools; install pycocotools>=2.0.8"
+        ) from exc
 
     frame_ids = {fid: i + 1 for i, fid in enumerate(sorted(gt_by_frame))}
     images = [{"id": i} for i in frame_ids.values()]

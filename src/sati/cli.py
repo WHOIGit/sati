@@ -9,11 +9,12 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import typer
-from honbu import OutputBlock, OutputLeaf, RefusalError
+from honbu import HashEntry, RefusalError
 from honbu.cli import (
     emit_warnings,
     exit_on_refusal,
     resolve_positional_config,
+    resolve_positional_run_ref,
     select_config_source,
     split_dash_rule,
 )
@@ -28,17 +29,18 @@ from honbu.cli.presets import (
     ResumeOpt,
     clobber_option,
 )
+from honbu.core.hashes import write_hash_entries
 from honbu.core.paths import sanitize_path_component
 from honbu.flow import (
     CommandSpec,
     Manifest,
+    config_dir_for,
     load_config,
     open_run,
     parent_record,
     resolve as honbu_resolve,
 )
 from honbu.flow.compose import check_overrides, prior_config_path
-from honbu.flow.resolve import anchor
 from honbu.materialize import (
     MaterializationRoot,
     MaterializationScope,
@@ -57,6 +59,7 @@ from sati.config_loader import (
     prepared_product_reusable,
 )
 from sati.config_schemas import CommandName, RootConfig
+from sati.hashing import PREPROCESSING_HASH_VERSION
 from sati.project import (
     CONVERT,
     EVAL,
@@ -139,12 +142,100 @@ def _validate_leaf_name(name: str, *, option: str = "--name") -> str:
     return sanitize_path_component(cleaned)
 
 
-def _anchor_output_leaves(block: OutputBlock, base_dir: Path) -> None:
-    """Anchor an output block's ``OutputLeaf.dir`` entries relative to ``base_dir``."""
-    block.dir = base_dir
-    for value in vars(block).values():
-        if isinstance(value, OutputLeaf) and value.dir is not None:
-            value.dir = anchor(value.dir, base=base_dir)
+def _validate_convert_output_path(
+    resolved_out: Path,
+    composed: Mapping[str, Any],
+    *,
+    clobber: bool,
+) -> bool:
+    """Validate ``convert --output`` before widening ``output_root`` containment.
+
+    Returns ``True`` when ``resolved_out`` lies outside the configured
+    ``output_root`` and has passed all safety checks, or ``False`` when it is
+    already strictly contained within ``output_root``.
+    """
+    if resolved_out == Path(resolved_out.anchor):
+        raise RefusalError(
+            f"refusing unsafe --output directory {resolved_out}: cannot target filesystem root"
+        )
+    try:
+        home_dir: Path | None = Path.home().resolve()
+    except RuntimeError:
+        home_dir = None
+    if home_dir is not None and resolved_out == home_dir:
+        raise RefusalError(
+            f"refusing unsafe --output directory {resolved_out}: cannot target home directory"
+        )
+    cwd = Path.cwd().resolve()
+    if resolved_out == cwd or cwd.is_relative_to(resolved_out):
+        raise RefusalError(
+            f"refusing unsafe --output directory {resolved_out}: cannot target or contain "
+            f"the current working directory ({cwd})"
+        )
+
+    probe = RootConfig.model_validate(dict(composed))
+    source_uri = probe.data.source.uri
+    if source_uri is not None:
+        source_path = (
+            source_uri.resolve()
+            if source_uri.is_absolute()
+            else (cwd / source_uri).resolve()
+        )
+        if resolved_out == source_path or source_path.is_relative_to(resolved_out):
+            raise RefusalError(
+                f"refusing unsafe --output directory {resolved_out}: cannot target or contain "
+                f"data.source.uri ({source_path})"
+            )
+
+    root_dir = (
+        probe.output_root.resolve()
+        if probe.output_root.is_absolute()
+        else (cwd / probe.output_root).resolve()
+    )
+    inside_root = resolved_out.is_relative_to(root_dir) and resolved_out != root_dir
+    if not inside_root:
+        if clobber and resolved_out.exists() and resolved_out.is_dir() and any(
+            resolved_out.iterdir()
+        ):
+            looks_like_sati_output = (
+                (resolved_out / "manifest.json").is_file()
+                or (resolved_out / "dataset_manifest.json").is_file()
+                or (resolved_out / "data.yaml").is_file()
+                or (resolved_out / "manifests").is_dir()
+            )
+            if not looks_like_sati_output:
+                raise RefusalError(
+                    f"refusing --clobber on non-empty directory outside output_root ({root_dir}): "
+                    f"{resolved_out} does not look like a prior SATI output "
+                    "(missing manifest.json, dataset_manifest.json, data.yaml, or manifests/)"
+                )
+        return True
+    return False
+
+
+def _record_trained_preprocessing_hash(run: Any, contract: InferenceContract) -> None:
+    """Persist the checkpoint contract's trained ``preprocessing_hash`` on the run."""
+    from sati.infer import trained_preprocessing_of
+
+    trained = trained_preprocessing_of(contract)
+    if trained is None:
+        return
+    trained_entry = HashEntry(
+        name="preprocessing_hash",
+        value=trained.value,
+        version=str(trained.source.get("version", PREPROCESSING_HASH_VERSION)),
+        source=dict(trained.source),
+        provenance="checkpoint_contract",
+    )
+    if run.command.mode == "produce" or run.config_dir != config_dir_for(run.run_dir, 1):
+        write_hash_entries(run.config_dir, {"preprocessing_hash": trained_entry})
+    if run.command.mode == "produce":
+        run.manifest.record_hash(
+            "preprocessing_hash",
+            trained_entry.value,
+            version=trained_entry.version,
+            provenance="checkpoint_contract",
+        )
 
 
 def _format_cli_argv(
@@ -217,30 +308,16 @@ def _parse_dual_mode_args(
         )
 
     run_dir_token = split.positionals[0] if split.positionals else None
+    resolved_ref: Path | None = None
     if run_dir_token is not None:
-        candidate = Path(run_dir_token)
-        if candidate.suffix.lower() in {".yaml", ".yml"} or (
-            candidate.is_file() and candidate.name != "resolved.yaml"
-        ):
-            raise RefusalError(
-                f"{run_dir_token!r} is an authored YAML file, not a run directory; "
-                f"run standalone with: sati {command_name} -c {run_dir_token} --checkpoint <ckpt>"
-            )
-        if candidate.is_dir():
-            if not (candidate / "config" / "resolved.yaml").is_file():
-                raise RefusalError(
-                    f"{candidate} is not a run directory (missing config/resolved.yaml); "
-                    f"pass a training run directory or run standalone with --checkpoint <ckpt>"
-                )
-        else:
-            raise RefusalError(
-                f"{run_dir_token!r} is not a run directory (missing config/resolved.yaml); "
-                f"pass a training run directory or run standalone with -c <path> --checkpoint <ckpt>"
-            )
+        resolved_ref = resolve_positional_run_ref(
+            run_dir_token,
+            standalone_hint=f"sati {command_name} -c {run_dir_token} --checkpoint <ckpt>",
+        )
         if resolved is not None:
             raise RefusalError("positional [RUN_DIR] and --resolved are mutually exclusive")
 
-    effective_resolved = Path(run_dir_token) if run_dir_token is not None else resolved
+    effective_resolved = resolved_ref if run_dir_token is not None else resolved
     if effective_resolved is not None:
         if config is not None:
             raise RefusalError(
@@ -509,33 +586,26 @@ def convert(
             extra_dirs=extra,
             command=CONVERT,
         )
-        effective_overrides = list(overrides)
-        resolved_out: Path | None = None
-        if output is not None:
-            resolved_out = output.resolve()
-            effective_overrides.extend(
-                [
-                    f"prepare_outputs.dir={resolved_out}",
-                    "prepare_outputs.dir_template=null",
-                ]
-            )
+        resolved_out = output.resolve() if output is not None else None
         loaded = load_config(
             source,
             ref,
-            overrides=effective_overrides,
+            overrides=overrides,
             extra_dirs=extra,
             project=SATI_PROJECT,
             command=CONVERT,
         )
+        composed_for_bundle = deepcopy(loaded.composed)
         resolve_mapping = deepcopy(loaded.composed)
         if resolved_out is not None:
-            probe = RootConfig.model_validate(dict(resolve_mapping))
-            root_dir = (
-                probe.output_root
-                if probe.output_root.is_absolute()
-                else (Path.cwd() / probe.output_root).resolve()
+            outside_root = _validate_convert_output_path(
+                resolved_out, resolve_mapping, clobber=clobber
             )
-            if not (resolved_out.is_relative_to(root_dir) and resolved_out != root_dir):
+            for target_mapping in (resolve_mapping, composed_for_bundle):
+                prep_section = target_mapping.setdefault("prepare_outputs", {})
+                prep_section["dir"] = str(resolved_out)
+                prep_section["dir_template"] = None
+            if outside_root:
                 resolve_mapping["output_root"] = str(resolved_out.parent)
 
         res = honbu_resolve(
@@ -557,7 +627,7 @@ def convert(
         )
         with open_run(
             res,
-            composed=loaded.composed,
+            composed=composed_for_bundle,
             project=SATI_PROJECT,
             argv_text=argv_text,
             clobber=clobber,
@@ -597,8 +667,6 @@ def train(
     from sati.train import execute_train_run
 
     with exit_on_refusal(prog="sati"):
-        if resume and resolved is None:
-            raise RefusalError("--resume requires --resolved <run_dir>")
         if fork_artifact is not None and fork_from is None:
             raise RefusalError("--fork-artifact requires --fork-from <run_dir>")
 
@@ -671,17 +739,25 @@ def train(
             resume=resume,
             extra_args=ctx.args,
         )
-        with open_run(
-            res,
-            composed=composed,
-            project=SATI_PROJECT,
-            argv_text=argv_text,
-            clobber=clobber,
-            resume=resume,
-            parent=parent,
-        ) as run:
-            emit_warnings(run.warnings)
-            checkpoint, digest = execute_train_run(run)
+        try:
+            with open_run(
+                res,
+                composed=composed,
+                project=SATI_PROJECT,
+                argv_text=argv_text,
+                clobber=clobber,
+                resume=resume,
+                parent=parent,
+            ) as run:
+                emit_warnings(run.warnings)
+                checkpoint, digest = execute_train_run(run)
+        except RefusalError as exc:
+            if resume and resolved is None and "nothing to resume" in str(exc):
+                raise RefusalError(
+                    f"{exc}; pass --resolved <run_dir> --resume when resuming a "
+                    "timestamped or random-id run"
+                ) from None
+            raise
         console.print(f"checkpoint: {checkpoint}")
         console.print(f"checkpoint_hash: {digest}")
 
@@ -721,7 +797,6 @@ def eval_cmd(
             _, run_dir = prior_config_path(effective_resolved, "resolved.yaml")
             ckpt_path = _resolve_augment_checkpoint(run_dir, checkpoint)
             leaf_slug = _validate_leaf_name(name or "eval")
-            leaf_dir = run_dir / "eval" / leaf_slug
             loaded = load_config(
                 "resolved",
                 effective_resolved,
@@ -732,7 +807,7 @@ def eval_cmd(
             )
             resolve_mapping, contract = _apply_contract_to_mapping(loaded.composed, ckpt_path)
             eval_section = resolve_mapping.setdefault("eval_outputs", {})
-            eval_section["dir"] = str(leaf_dir.resolve())
+            eval_section["dir"] = f"eval/{leaf_slug}"
             eval_section["dir_template"] = None
             res = honbu_resolve(
                 resolve_mapping,
@@ -742,7 +817,6 @@ def eval_cmd(
                 replay=True,
                 overrides=loaded.overrides,
             )
-            _anchor_output_leaves(res.config.eval_outputs, leaf_dir)
             argv_text = _format_cli_argv(
                 "eval",
                 resolved=resolved,
@@ -760,6 +834,7 @@ def eval_cmd(
                 clobber=clobber,
             ) as run:
                 emit_warnings(run.warnings)
+                _record_trained_preprocessing_hash(run, contract)
                 results, metrics = execute_eval(
                     run.config, checkpoint=ckpt_path, contract=contract
                 )
@@ -818,6 +893,7 @@ def eval_cmd(
                 clobber=clobber,
             ) as run:
                 emit_warnings(run.warnings)
+                _record_trained_preprocessing_hash(run, contract)
                 results, metrics = execute_eval(
                     run.config, checkpoint=ckpt_path, contract=contract
                 )
@@ -886,7 +962,6 @@ def infer(
             _, run_dir = prior_config_path(effective_resolved, "resolved.yaml")
             ckpt_path = _resolve_augment_checkpoint(run_dir, checkpoint)
             leaf_slug = _validate_leaf_name(name or "infer")
-            leaf_dir = run_dir / "infer" / leaf_slug
             loaded = load_config(
                 "resolved",
                 effective_resolved,
@@ -897,7 +972,7 @@ def infer(
             )
             resolve_mapping, contract = _apply_contract_to_mapping(loaded.composed, ckpt_path)
             infer_section = resolve_mapping.setdefault("infer_outputs", {})
-            infer_section["dir"] = str(leaf_dir.resolve())
+            infer_section["dir"] = f"infer/{leaf_slug}"
             infer_section["dir_template"] = None
             res = honbu_resolve(
                 resolve_mapping,
@@ -907,7 +982,6 @@ def infer(
                 replay=True,
                 overrides=loaded.overrides,
             )
-            _anchor_output_leaves(res.config.infer_outputs, leaf_dir)
             class_mapping = {int(k): v for k, v in contract.class_mapping.items()}
             argv_text = _format_cli_argv(
                 "infer",
@@ -927,6 +1001,7 @@ def infer(
                 clobber=clobber,
             ) as run:
                 emit_warnings(run.warnings)
+                _record_trained_preprocessing_hash(run, contract)
                 results = execute_infer(
                     run.config,
                     checkpoint=ckpt_path,
@@ -985,6 +1060,7 @@ def infer(
                 clobber=clobber,
             ) as run:
                 emit_warnings(run.warnings)
+                _record_trained_preprocessing_hash(run, contract)
                 results = execute_infer(
                     run.config,
                     checkpoint=ckpt_path,
@@ -1042,7 +1118,6 @@ def export(
             _, run_dir = prior_config_path(effective_resolved, "resolved.yaml")
             ckpt_path = _resolve_augment_checkpoint(run_dir, checkpoint)
             leaf_slug = _validate_leaf_name(name or fmt)
-            leaf_dir = run_dir / "exports" / leaf_slug
             loaded = load_config(
                 "resolved",
                 effective_resolved,
@@ -1055,7 +1130,7 @@ def export(
                 loaded.composed, ckpt_path, pin_geometry=True
             )
             export_section = resolve_mapping.setdefault("export_outputs", {})
-            export_section["dir"] = str(leaf_dir.resolve())
+            export_section["dir"] = f"exports/{leaf_slug}"
             export_section["dir_template"] = None
             res = honbu_resolve(
                 resolve_mapping,
@@ -1065,7 +1140,6 @@ def export(
                 replay=True,
                 overrides=loaded.overrides,
             )
-            _anchor_output_leaves(res.config.export_outputs, leaf_dir)
             argv_text = _format_cli_argv(
                 "export",
                 resolved=resolved,

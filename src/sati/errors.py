@@ -19,6 +19,14 @@ class SatiError(HonbuError):
     """User-facing refusal handled by the CLI as a clean exit (code 1)."""
 
 
+class CheckpointContractError(SatiError, ValueError):
+    """A checkpoint lacks a valid, verified SATI inference contract."""
+
+
+class MissingDependencyError(SatiError, RuntimeError):
+    """An optional or runtime dependency required by the invoked operation is missing."""
+
+
 class PreprocessingOverrideRefused(SatiError):
     """A model-coupled preprocessing field disagrees with the checkpoint.
 
@@ -45,3 +53,11 @@ class PreprocessingOverrideRefused(SatiError):
         self.field_name = field_name
         self.resolved = resolved
         self.contract = contract
+
+
+__all__ = [
+    "CheckpointContractError",
+    "MissingDependencyError",
+    "PreprocessingOverrideRefused",
+    "SatiError",
+]

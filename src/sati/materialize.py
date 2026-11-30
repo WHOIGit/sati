@@ -299,9 +299,10 @@ def materialize_dataset(
         }
         for f in dataset.frames
     ]
+    frames_by_id = {f.fullframe_id: f for f in dataset.frames}
     annotation_rows = []
     for ann in dataset.annotations:
-        frame = next(f for f in dataset.frames if f.fullframe_id == ann.fullframe_id)
+        frame = frames_by_id[ann.fullframe_id]
         x1, y1, x2, y2 = ann.bbox_xyxy
         w, h = x2 - x1, y2 - y1
         annotation_rows.append(

@@ -27,12 +27,12 @@ from honbu.cli.presets import (
     ResolvedOpt,
 )
 from honbu.compare import (
-    ABSENT,
     Comparison,
     ComparisonLevel,
     ConfigOperand,
     HashComparison,
     compare_operands,
+    comparison_to_dict,
     render_comparison,
 )
 from honbu.errors import HonbuError, RefusalError, TemplateError
@@ -41,6 +41,7 @@ from honbu.flow.compose import prior_config_path
 from honbu.materialize import (
     FileDrift,
     compare_materialized_config,
+    file_drift_to_dict,
     materialized_file_drift,
     plan_materialization,
     render_file_drift,
@@ -123,67 +124,6 @@ def _emit(summary: dict[str, Any], fmt: str, title: str) -> None:
     for key, value in _flatten(summary).items():
         table.add_row(key, str(value))
     console.print(table)
-
-
-def _serialize_value(value: Any) -> Any:
-    if value is ABSENT:
-        return None
-    if isinstance(value, Path):
-        return str(value)
-    return value
-
-
-def comparison_to_dict(comparison: Comparison) -> dict[str, Any]:
-    return {
-        "level": comparison.level,
-        "labels": list(comparison.labels),
-        "differences": [
-            {
-                "path": diff.path,
-                "values": {
-                    label: ("<absent>" if val is ABSENT else _serialize_value(val))
-                    for label, val in zip(comparison.labels, diff.values)
-                },
-                "moved_hashes": list(diff.moved_hashes),
-                "excluded": diff.excluded,
-            }
-            for diff in comparison.differences
-        ],
-        "residual_paths": list(comparison.residual_paths),
-        "opaque_hashes": list(comparison.opaque_hashes),
-        "hash_comparisons": [
-            {
-                "name": hc.name,
-                "equal": hc.equal,
-                "values": {
-                    label: val for label, val in zip(comparison.labels, hc.values)
-                },
-                "source_differences": [
-                    {
-                        "path": sdiff.path,
-                        "values": {
-                            label: ("<absent>" if val is ABSENT else _serialize_value(val))
-                            for label, val in zip(comparison.labels, sdiff.values)
-                        },
-                    }
-                    for sdiff in hc.source_differences
-                ],
-            }
-            for hc in comparison.hash_comparisons
-        ],
-    }
-
-
-def file_drift_to_dict(drift: FileDrift) -> dict[str, Any]:
-    return {
-        "local_root": str(drift.local_root),
-        "packaged_root": str(drift.packaged_root),
-        "has_drift": drift.has_drift,
-        "modified": list(drift.modified),
-        "unchanged": list(drift.unchanged),
-        "local_only": list(drift.local_only),
-        "packaged_only": list(drift.packaged_only),
-    }
 
 
 def summarize_config(
