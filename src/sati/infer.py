@@ -433,8 +433,9 @@ def write_results_sidecar(
     trained_preprocessing: HashWithSource | None = None,
 ) -> Path:
     """§4.5 sidecar for a results table: class map + each hash paired with its
-    verifiable source. Infer over new imagery has no class map (empty); eval
-    over a prepared split passes the prepared manifest's.
+    verifiable source. Infer passes the checkpoint contract's class mapping
+    (falling back to ``{}`` only when invoked without a contract); eval over a
+    prepared split passes the prepared manifest's.
 
     ``trained_preprocessing`` is the checkpoint contract's own preprocessing hash
     and source. ``cfg.slicing`` holds the *runtime* pyramid, which may have been

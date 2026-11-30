@@ -32,15 +32,11 @@ image.
   result rows and its artifact directory and neither may be silently shared
 
 ### Requirement: Each artifact depicts one pipeline state
-The uncombined per-level image SHALL show slice predictions at or above the
-configured confidence threshold, mapped into that level's coordinates, before
-within-level combining. The combined per-level image SHALL show that level's
-within-level winners. The uncombined stacked image SHALL show every level's
-confidence-filtered slice predictions mapped to full resolution. The combined
-stacked image SHALL show every level's within-level winners mapped to full
-resolution — the input to cross-level combining. The final image SHALL show the
-cross-level winners. Both stacked images SHALL distinguish boxes by contributing
-level.
+Per-level images SHALL show confidence-filtered slice predictions (uncombined)
+and within-level winners (combined) in that level's coordinates. Stacked images
+SHALL show those same two stages across all levels in full-resolution
+coordinates, distinguishing boxes by contributing level. The final image SHALL
+show cross-level winners.
 
 #### Scenario: Attributing a lost box
 - **WHEN** a detection appears in a level's uncombined image but not in that

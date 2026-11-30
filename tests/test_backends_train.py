@@ -21,6 +21,7 @@ from sati.config_loader import compose_and_resolve, resolve_configuration
 from sati.hashing import (
     class_mapping_hash,
     class_mapping_hash_full_source,
+    prepared_dataset_hash,
     preprocessing_hash,
 )
 from sati.manifests import (
@@ -38,6 +39,7 @@ from sati.train import (
     execute_train_run,
     locate_data_yaml,
     normalize_epoch_metrics,
+    summarize_training_csv,
 )
 
 
@@ -55,8 +57,9 @@ def _cfg(tmp_path, overrides=()):
         command="train",
         base_dir=tmp_path,
     )
-    cfg.data.prepared.dataset_hash = "sha256:" + "d" * 64
-    cfg.data.prepared.prepared_dataset_hash = "sha256:" + "p" * 64
+    dataset_digest = "sha256:" + "d" * 64
+    cfg.data.prepared.dataset_hash = dataset_digest
+    cfg.data.prepared.prepared_dataset_hash = prepared_dataset_hash(dataset_digest, cfg.slicing)
     cfg.data.prepared.prepared_dataset_id = "prepared-product"
     return cfg
 
@@ -65,6 +68,10 @@ def _fake_prepared_tree(tmp_path, cfg):
     root = tmp_path / "prepared"
     yolo = root / "yolo"
     yolo.mkdir(parents=True, exist_ok=True)
+    dataset_digest = cfg.data.prepared.dataset_hash or ("sha256:" + "d" * 64)
+    prepared_digest = cfg.data.prepared.prepared_dataset_hash or prepared_dataset_hash(
+        dataset_digest, cfg.slicing
+    )
     (yolo / "data.yaml").write_text(
         yaml.safe_dump(
             {
@@ -72,8 +79,8 @@ def _fake_prepared_tree(tmp_path, cfg):
                 "train": "images/training",
                 "val": "images/validation",
                 "names": {0: "ring", 1: "spiral"},
-                "sati_dataset_hash": cfg.data.prepared.dataset_hash,
-                "sati_prepared_dataset_hash": cfg.data.prepared.prepared_dataset_hash,
+                "sati_dataset_hash": dataset_digest,
+                "sati_prepared_dataset_hash": prepared_digest,
                 "sati_preprocessing_hash": preprocessing_hash(cfg.slicing),
             }
         )
@@ -88,11 +95,11 @@ def _fake_prepared_tree(tmp_path, cfg):
                     source=class_mapping_hash_full_source({0: "ring", 1: "spiral"}),
                 ),
                 "dataset_hash": HashWithSource(
-                    value=cfg.data.prepared.dataset_hash or "sha256:" + "d" * 64,
+                    value=dataset_digest,
                     source={"version": "3", "stub": "dataset"},
                 ),
                 "prepared_dataset_hash": HashWithSource(
-                    value=cfg.data.prepared.prepared_dataset_hash or "sha256:" + "p" * 64,
+                    value=prepared_digest,
                     source={"version": "2", "stub": "prepared"},
                 ),
             },
@@ -153,6 +160,55 @@ def test_locate_data_yaml_and_prepared_gate(tmp_path):
     cfg.data.prepared.prepared_dataset_hash = "sha256:" + "x" * 64
     with pytest.raises(TrainRefusedError, match="expected.*observed"):
         check_prepared_gate(data_yaml, cfg)
+
+
+@pytest.mark.parametrize(
+    "override",
+    ["slicing.min_area_ratio=0.75", "slicing.size_gate_px=32"],
+)
+def test_prepared_gate_rejects_slicing_target_gate_mismatch_with_explicit_uri(
+    tmp_path, override
+):
+    base_cfg = _cfg(tmp_path)
+    data_yaml = _fake_prepared_tree(tmp_path, base_cfg)
+
+    # Resolve with explicit data.prepared.uri so pre_resolve_prepared_identity
+    # populates cfg.data.prepared.* directly from manifests/_metadata.json.
+    _, mismatched_res, _ = resolve_configuration(
+        [
+            "data.source.uri=unused.json",
+            f"data.prepared.uri={tmp_path}/prepared",
+            "model.num_classes=2",
+            f"output_root={tmp_path}",
+            "training_outputs.dir=run",
+            "training_outputs.dir_template=null",
+            override,
+        ],
+        command="train",
+        base_dir=tmp_path,
+    )
+    # Even though cfg.data.prepared.prepared_dataset_hash matches data.yaml,
+    # recomputing from cfg.slicing catches the min_area_ratio / size_gate_px drift.
+    assert mismatched_res.config.data.prepared.prepared_dataset_hash == (
+        base_cfg.data.prepared.prepared_dataset_hash
+    )
+    with pytest.raises(TrainRefusedError, match="prepared_dataset_hash.*expected.*observed"):
+        check_prepared_gate(data_yaml, mismatched_res.config)
+
+
+def test_summarize_training_csv_zero_map_beats_missing_row(tmp_path):
+    csv_path = tmp_path / "results.csv"
+    with csv_path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["epoch", "metrics/mAP50-95(B)"])
+        writer.writeheader()
+        writer.writerow({"epoch": 0, "metrics/mAP50-95(B)": ""})
+        writer.writerow({"epoch": 1, "metrics/mAP50-95(B)": "0.0"})
+
+    progress, best = summarize_training_csv(csv_path)
+    assert progress == {"epoch": 1, "epochs_completed": 2}
+    assert best is not None
+    assert best["epoch"] == 1
+    assert best["metrics"]["validation.map50_95"] == 0.0
 
 
 def test_training_normalization_helpers(tmp_path):
@@ -257,7 +313,7 @@ def test_ultralytics_backend_train_kwargs(tmp_path, monkeypatch):
             "training.epochs=3",
             "training.lr=0.01",
             "training.device=cpu",
-            "+training.yolo_augment.fliplr=0.5",
+            "training.yolo_augment.fliplr=0.5",
         ],
     )
 

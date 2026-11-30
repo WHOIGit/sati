@@ -246,3 +246,72 @@ def _eval_rows(tmp_path, cfg, checkpoint, run_dir):
         tmp_path / run_dir / "results" / "validation_results.parquet",
         VALIDATION_RESULTS_SCHEMA,
     ).to_pylist()
+
+
+def test_execute_eval_refuses_mismatched_contract_class_mapping(tmp_path):
+    """Eval refuses before loading/running the backend if contract classes disagree."""
+    from sati.checkpoints import build_inference_contract
+    from sati.errors import CheckpointContractError
+
+    cfg = _cfg(tmp_path)
+    _prepare_tiny_dataset(tmp_path, cfg)  # prepared class map: {0: "ring", 1: "spiral"}
+    checkpoint = tmp_path / "fake.pt"
+    checkpoint.write_bytes(b"checkpoint")
+
+    # Matching contract succeeds
+    matching_contract = build_inference_contract(cfg, class_mapping={0: "ring", 1: "spiral"})
+    _, metrics = execute_eval(
+        cfg, checkpoint=checkpoint, backend=SilentBackend(), contract=matching_contract
+    )
+    assert metrics["n_frames"] == 1
+
+    # Different class names, swapped order, and different count all raise before inference
+    for bad_mapping in (
+        {0: "ring", 1: "tooth"},
+        {0: "spiral", 1: "ring"},
+        {0: "ring"},
+    ):
+        bad_contract = build_inference_contract(cfg, class_mapping=bad_mapping)
+        backend = SilentBackend()
+        with pytest.raises(CheckpointContractError, match="class_mapping_hash"):
+            execute_eval(cfg, checkpoint=checkpoint, backend=backend, contract=bad_contract)
+        assert not hasattr(backend, "loaded")
+
+
+def test_execute_eval_renders_overlays_only_when_artifacts_enabled(tmp_path, monkeypatch):
+    """Eval writes no overlays by default; enabling eval_outputs.artifacts renders per frame."""
+    import sati.render as render_mod
+
+    written: list[tuple[str, str, tuple[str, ...]]] = []
+
+    def _fake_render_artifact(artifact, out_path, style_config):
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"fake-jpg")
+        written.append((artifact.name, str(out_path), artifact.categories))
+        return out_path
+
+    monkeypatch.setattr(render_mod, "render_artifact", _fake_render_artifact)
+
+    # Default: eval_outputs.artifacts.enabled is False -> no overlays
+    cfg_default = _cfg(tmp_path)
+    _prepare_tiny_dataset(tmp_path, cfg_default)
+    checkpoint = tmp_path / "fake.pt"
+    checkpoint.write_bytes(b"checkpoint")
+    execute_eval(cfg_default, checkpoint=checkpoint, backend=SilentBackend())
+    assert written == []
+    assert cfg_default.eval_outputs.artifacts.dir is not None
+    assert not cfg_default.eval_outputs.artifacts.dir.exists()
+
+    # Enabled: overlays are written under eval_outputs.artifacts.dir with prepared class names
+    cfg_render = _cfg(
+        tmp_path,
+        ["eval_outputs.dir=run_rendered", "eval_outputs.artifacts.enabled=true"],
+    )
+    execute_eval(cfg_render, checkpoint=checkpoint, backend=SilentBackend())
+    artifacts_dir = cfg_render.eval_outputs.artifacts.dir
+    assert artifacts_dir is not None and artifacts_dir.is_dir()
+    names = {name for name, _, _ in written}
+    assert {"final", "levels-stacked", "raw-levels-stacked"} <= names
+    final_entry = next(entry for entry in written if entry[0] == "final")
+    assert final_entry[2] == ("ring", "spiral")
+    assert (artifacts_dir / "2" / render_mod.FULLFRAME_SUBDIR / "final.jpg").is_file()

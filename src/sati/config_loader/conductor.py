@@ -29,8 +29,9 @@ from honbu.flow import (
     resolve as honbu_resolve,
 )
 from honbu.flow.compose import ConfigSource
+from pydantic import ValidationError
 
-from sati.config_schemas import CommandName, RootConfig
+from sati.config_schemas import CommandName, RootConfig, SlicingConfig
 from sati.errors import SatiError
 from sati.hashing import prepared_dataset_id
 from sati.io import IngestedDataset
@@ -127,6 +128,26 @@ def check_authored_invariants(composed: Mapping[str, Any], command: CommandSpec)
             )
 
 
+def _format_validation_error(exc: ValidationError) -> str:
+    """Format a Pydantic ``ValidationError`` into a concise user-facing refusal message."""
+    lines: list[str] = []
+    for err in exc.errors(include_url=False):
+        loc = ".".join(str(part) for part in err.get("loc", ()))
+        msg = str(err.get("msg", ""))
+        lines.append(f"  {loc}: {msg}" if loc else f"  {msg}")
+    if not lines:
+        return str(exc)
+    return "invalid configuration:\n" + "\n".join(lines)
+
+
+def _validate_probe(mapping: Mapping[str, Any]) -> RootConfig:
+    """Validate a composed mapping as ``RootConfig``, raising ``RefusalError`` on schema errors."""
+    try:
+        return RootConfig.model_validate(dict(mapping))
+    except ValidationError as exc:
+        raise RefusalError(_format_validation_error(exc)) from None
+
+
 def _absolutize_probe_paths(probe: RootConfig, base: Path) -> None:
     for attr in ("uri", "split_file", "image_root"):
         value = getattr(probe.data.source, attr)
@@ -144,13 +165,17 @@ def pre_resolve_prepared_identity(
     command: CommandSpec,
     cwd: Path | None = None,
     replay: bool = False,
+    slicing_override: SlicingConfig | None = None,
 ) -> tuple[dict[str, Any], PreparedIdentity, bool]:
     """Pre-resolve logical/prepared dataset identities outside pure Honbu ``resolve()``.
 
     Returns ``(resolve_mapping, prepared_identity, injected)``. When ``injected``
     is ``True``, ``resolve_mapping`` carries populated ``data.prepared.*`` fields
     (while the caller's ``composed`` mapping stays untouched for
-    ``config/composed.yaml``).
+    ``config/composed.yaml``). When ``slicing_override`` is provided and
+    ``data.prepared.uri`` is omitted, the prepared identity and cache target are
+    derived from ``slicing_override`` (e.g. a checkpoint's trained slicing) while
+    preserving ``resolve_mapping["slicing"]`` at its runtime value.
     """
     base = (cwd or Path.cwd()).resolve()
     if replay:
@@ -170,7 +195,7 @@ def pre_resolve_prepared_identity(
     if command.slug not in {"prepare", "train", "eval"}:
         return dict(composed), PreparedIdentity(), False
 
-    probe = RootConfig.model_validate(dict(composed))
+    probe = _validate_probe(composed)
     _absolutize_probe_paths(probe, base)
 
     if command.slug == "prepare":
@@ -244,20 +269,29 @@ def pre_resolve_prepared_identity(
     from sati.dataset_identity import dataset_identity_sources, load_source_dataset
 
     dataset = load_source_dataset(probe)
+    probe_for_identity = (
+        probe.model_copy(update={"slicing": slicing_override})
+        if slicing_override is not None
+        else probe
+    )
     (
         logical_hash,
         logical_source,
         prepared_hash,
         prepared_source,
         prepared_id,
-    ) = dataset_identity_sources(dataset, probe)
+    ) = dataset_identity_sources(dataset, probe_for_identity)
     populated = deepcopy(dict(composed))
     prepared_section = populated.setdefault("data", {}).setdefault("prepared", {})
     prepared_section["dataset_hash"] = logical_hash
     prepared_section["prepared_dataset_hash"] = prepared_hash
     prepared_section["prepared_dataset_id"] = prepared_id
+    prepare_mapping = populated
+    if slicing_override is not None:
+        prepare_mapping = deepcopy(populated)
+        prepare_mapping["slicing"] = slicing_override.model_dump(mode="json")
     prepare_res = honbu_resolve(
-        populated,
+        prepare_mapping,
         command=PREPARE,
         project=SATI_PROJECT,
         cwd=base,

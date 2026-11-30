@@ -1,8 +1,0 @@
-architecture:
-  source: ultralytics
-  name: yolo26s
-weights:
-  source: library
-  uri: yolo26s.pt
-num_classes: null
-imgsz: null

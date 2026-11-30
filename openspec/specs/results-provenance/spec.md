@@ -38,15 +38,12 @@ SHALL write a one-element list rather than a null.
 - **THEN** the absorbed-class list has exactly that member's class
 
 ### Requirement: Result provenance
-Every result row SHALL carry applicable config, dataset, prepared dataset,
+Every result row SHALL record applicable config, dataset, prepared dataset,
 target schema, class mapping, model config, preprocessing, effective
-preprocessing, checkpoint, and scope-specific recombination identities, plus
-frame/split/run/schema context. The scope-specific recombination identity SHALL
-cover the merge method, the match metric, the matching mode, the confidence
-filter, and the thresholds in scope. The preprocessing identity SHALL describe
-the pyramid the checkpoint was trained on; the effective preprocessing identity
-SHALL describe the pyramid the run actually used, and the two SHALL be equal
-whenever no slice-geometry override is in effect.
+preprocessing, checkpoint, and scoped recombination identities (method, metric,
+mode, confidence filter, scoped thresholds) plus frame/split/run/schema context.
+`preprocessing_hash` SHALL describe the trained pyramid and
+`effective_preprocessing_hash` the runtime pyramid, equal unless re-sliced.
 
 #### Scenario: Final merge provenance
 - **WHEN** a final merge row is written
@@ -193,15 +190,12 @@ recombination, and output policy.
 - **THEN** model hashes match while config hashes may differ
 
 ### Requirement: Current model and compatibility identities
-The Honbu `HashRegistry` SHALL declare pure `config_hash`,
-`target_schema_hash`, `model_config_hash`, `preprocessing_hash`,
-`effective_preprocessing_hash`, and fanned `recombination_hash`
-(`level_merge`, `final_merge`), plus Wave 2 input-reading `dataset_hash`,
-`prepared_dataset_hash`, `class_mapping_hash`, `init_checkpoint_hash`,
-`checkpoint_hash`, and optional `model_hash`. `preprocessing_hash` and
-`effective_preprocessing_hash` SHALL share one source definition and one
-`version`, differing only in whether that source is built from the checkpoint
-contract's preprocessing or from the resolved runtime preprocessing.
+The Honbu `HashRegistry` SHALL declare pure `config_hash`, `target_schema_hash`,
+`model_config_hash`, `preprocessing_hash`, `effective_preprocessing_hash`, and
+fanned `recombination_hash` (`level_merge`, `final_merge`), plus Wave 2
+`dataset_hash`, `prepared_dataset_hash`, `class_mapping_hash`,
+`init_checkpoint_hash`, `checkpoint_hash`, and `model_hash`. Both preprocessing
+hashes SHALL share one source definition and `version` (contract vs. runtime).
 
 #### Scenario: Version update
 - **WHEN** a source definition changes
@@ -213,13 +207,12 @@ contract's preprocessing or from the resolved runtime preprocessing.
   version and digest together
 
 ### Requirement: Read-only artifact inspection
-`sati inspect` SHALL summarize configs, config drift, N-way config comparisons,
-products, slices, results (reading Honbu's `manifest.json`), and checkpoints
-or exports (`inspect checkpoint <path_or_run_dir>`, renamed from `inspect
-model`) without a forward pass or write; JSON uses `--format json`. Hash-aware
-config comparison (`--level by_hash`) SHALL attribute slice-geometry differences
-to preprocessing identities without flagging `model_config_hash` as differing,
-while pinned slice-size changes move `model_config_hash` as well.
+`sati inspect` SHALL summarize configs, config drift, N-way comparisons,
+products, slices, results (including Honbu `manifest.json`), and checkpoints or
+exports (`inspect checkpoint`) without writes or a forward pass; JSON uses
+`--format json`. `--level by_hash` SHALL attribute slice-geometry changes to
+preprocessing hashes without moving `model_config_hash`, while pinned slice-size
+changes move both.
 
 #### Scenario: Results inspection
 - **WHEN** a canonical results path or run is inspected

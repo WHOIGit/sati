@@ -30,7 +30,14 @@ from sati.hashing import (
     target_schema_hash,
     target_schema_hash_full_source,
 )
-from sati.io import IngestedAnnotation, IngestedDataset, IngestedFrame, IngestError, read_image
+from sati.io import (
+    IngestedAnnotation,
+    IngestedDataset,
+    IngestedFrame,
+    IngestError,
+    detect_color_mode,
+    read_image,
+)
 from sati.manifests import (
     ANNOTATIONS_SCHEMA,
     FULLFRAMES_SCHEMA,
@@ -148,6 +155,7 @@ def slice_stem(fullframe_id: str, spec: SliceSpec) -> str:
 class _FrameOutput:
     slice_rows: list[dict]
     slice_ann_rows: list[dict]
+    color_mode: str
 
 
 def _yolo_label_line(class_id: int, bbox_slice: tuple, emitted_wh: tuple[int, int]) -> str:
@@ -180,6 +188,7 @@ def materialize_frame(
             f"frame '{frame.fullframe_id}': manifest says {frame.width}x{frame.height}, "
             f"decoded image is {actual_hw[1]}x{actual_hw[0]}"
         )
+    color_mode = detect_color_mode(pixels)
 
     fullres_wh = (frame.width, frame.height)
     plan: FramePlan = plan_frame(fullres_wh, cfg.slicing)
@@ -250,7 +259,11 @@ def materialize_frame(
                 "affine_slice_to_fullres": spec.affine_slice_to_fullres.as_list(),
             }
         )
-    return _FrameOutput(slice_rows=slice_rows, slice_ann_rows=slice_ann_rows)
+    return _FrameOutput(
+        slice_rows=slice_rows,
+        slice_ann_rows=slice_ann_rows,
+        color_mode=color_mode,
+    )
 
 
 def write_data_yaml(
@@ -289,16 +302,6 @@ def materialize_dataset(
     for ann in dataset.annotations:
         anns_by_frame.setdefault(ann.fullframe_id, []).append(ann)
 
-    fullframe_rows = [
-        {
-            "fullframe_id": f.fullframe_id,
-            "source_uri": f.source_uri,
-            "dataset_split": f.dataset_split,
-            "fullres_wh": [f.width, f.height],
-            "color_mode": f.color_mode,
-        }
-        for f in dataset.frames
-    ]
     frames_by_id = {f.fullframe_id: f for f in dataset.frames}
     annotation_rows = []
     for ann in dataset.annotations:
@@ -323,6 +326,7 @@ def materialize_dataset(
             }
         )
 
+    fullframe_rows: list[dict] = []
     slice_rows: list[dict] = []
     slice_ann_rows: list[dict] = []
     for frame in dataset.frames:  # sequential: one frame + stack in memory at a time
@@ -332,6 +336,19 @@ def materialize_dataset(
             cfg,
             dataset_root,
             slice_ann_id_start=len(slice_ann_rows),
+        )
+        fullframe_rows.append(
+            {
+                "fullframe_id": frame.fullframe_id,
+                "source_uri": frame.source_uri,
+                "dataset_split": frame.dataset_split,
+                "fullres_wh": [frame.width, frame.height],
+                # Record pixel-verified color_mode in fullframes.parquet; logical
+                # dataset_hash below intentionally hashes the pre-decode IngestedDataset
+                # so prepared_dataset_hash matches pre_resolve_prepared_identity and
+                # prepared_product_reusable without requiring full pixel decode.
+                "color_mode": output.color_mode,
+            }
         )
         slice_rows.extend(output.slice_rows)
         slice_ann_rows.extend(output.slice_ann_rows)

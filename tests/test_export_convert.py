@@ -15,6 +15,7 @@ from sati.config_loader import compose_and_resolve
 from sati.convert import execute_convert
 from sati.export import execute_export
 from sati.io import IngestError
+from sati.manifests import ANNOTATIONS_SCHEMA, FULLFRAMES_SCHEMA, read_manifest
 
 
 def _cfg(tmp_path, *, command="export", overrides=()):
@@ -114,3 +115,46 @@ def test_convert_unknown_target(tmp_path):
     _tiny_coco(tmp_path)
     with pytest.raises(IngestError, match="unknown convert target"):
         execute_convert(_cfg(tmp_path, command="convert"), to="bad")
+
+
+def test_convert_to_manifests_respects_split_file(tmp_path):
+    for i in (1, 2, 3):
+        cv2.imwrite(str(tmp_path / f"img{i}.png"), np.zeros((50, 80, 3), np.uint8))
+    (tmp_path / "anns.json").write_text(
+        json.dumps(
+            {
+                "images": [
+                    {"id": i, "file_name": f"img{i}.png", "width": 80, "height": 50}
+                    for i in (1, 2, 3)
+                ],
+                "annotations": [
+                    {
+                        "id": 10 + i,
+                        "image_id": i,
+                        "category_id": 1,
+                        "bbox": [10, 10, 20, 15],
+                    }
+                    for i in (1, 2, 3)
+                ],
+                "categories": [{"id": 1, "name": "ring"}],
+            }
+        )
+    )
+    splits = tmp_path / "splits.toml"
+    splits.write_text('training = ["1"]\nvalidation = ["img2.png"]\n')
+
+    cfg = _cfg(
+        tmp_path,
+        command="convert",
+        overrides=[f"data.source.split_file={splits}"],
+    )
+    with pytest.warns(UserWarning, match="'3' absent from split file"):
+        manifests = execute_convert(cfg, to="manifests")
+
+    fullframes = read_manifest(manifests / "fullframes.parquet", FULLFRAMES_SCHEMA).to_pylist()
+    annotations = read_manifest(manifests / "annotations.parquet", ANNOTATIONS_SCHEMA).to_pylist()
+    assert {r["fullframe_id"]: r["dataset_split"] for r in fullframes} == {
+        "1": "training",
+        "2": "validation",
+    }
+    assert {r["fullframe_id"] for r in annotations} == {"1", "2"}

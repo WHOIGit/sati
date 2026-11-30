@@ -17,13 +17,14 @@ from pathlib import Path
 import yaml
 
 from sati.config_schemas import RootConfig
+from sati.dataset_identity import load_source_dataset
 from sati.hashing import (
     class_mapping_hash,
     class_mapping_hash_full_source,
     dataset_hash,
     dataset_hash_full_source,
 )
-from sati.io import IngestedDataset, IngestError, ingest_coco, ingest_yolo
+from sati.io import IngestedDataset, IngestError
 from sati.manifests import (
     ANNOTATIONS_SCHEMA,
     FULLFRAMES_SCHEMA,
@@ -210,10 +211,7 @@ def execute_convert(cfg: RootConfig, *, to: str) -> Path:
         raise IngestError("prepare_outputs.dir was not resolved")
     run_dir = cfg.prepare_outputs.dir
     if to == "manifests":
-        if cfg.data.source.format == "coco":
-            dataset = ingest_coco(cfg.data.source.uri, image_root=cfg.data.source.image_root)
-        else:
-            dataset = ingest_yolo(cfg.data.source.uri)
+        dataset = load_source_dataset(cfg)
         return dataset_to_manifests(dataset, run_dir / "manifests")
     manifests_dir = _find_manifests_dir(cfg.data.source.uri)
     if to == "coco":

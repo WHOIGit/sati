@@ -18,7 +18,7 @@ Owns all `sati.*` modules, including the Honbu project spine (`sati.project`), s
 - Slicing supports `level_policy.kind=auto` and `start_then_geometric`; **each policy owns its own factor** (`level_policy.downsample_factor` / `.subsequent_downsample_factor` — no shared top-level knob). Level index 0 ⇔ full-res always; below-full-res stacks number from 1, so pyramids are keyed by level index (`LevelPyramid`), never list position.
 - Stretched slice windows are emitted via the sharp-source rule (finest sufficient level, else full-res; §6.1) — never upscaled from their own level's pixels.
 - Split TOML entries may name source image filenames, source image stems, or SATI fullframe ids; aliases must resolve unambiguously.
-- `training.yolo_augment.*` fields are optional pass-throughs to stock Ultralytics train kwargs; omitted fields preserve Ultralytics defaults.
+- `training.yolo_augment.*` fields default to off (`0.0`/`0`, with classification-only `auto_augment: null`) for deterministic training; setting a field to `null` defers to Ultralytics' own default, and `augmentation/ultralytics` reproduces stock Ultralytics augmentation.
 - Packaged defaults live in `src/sati/config_defaults/` (with `__init__.py` so `importlib.resources.files("sati.config_defaults")` resolves to a real directory; `rendering/style.toml` is the packaged overlay style file). Config search is repeatable `--config-dir` → automatic `./configs` → packaged defaults.
 - Positional `[CONFIG]`, `-c`/`--config`, `--resolved`, and `--fork-from` (with `--fork-artifact`) are exclusive config roots on `prepare`/`convert`/`train`. `train --fork-from` auto-wires `model.weights` to the parent artifact unless explicitly overridden.
 - `eval`, `infer`, and `export` follow Option A dual-mode execution: optional positional `[RUN_DIR]` (or `--resolved`) augments `<run_dir>/{eval,infer,exports}/<name>/` using `run.artifact("best_checkpoint")` unless `--checkpoint` overrides, leaving the training run's `state` and index-1 `config/resolved.yaml` untouched; standalone `--checkpoint` produces a new run directory under `output_root`. Passing an authored YAML or non-run directory positionally to `eval`/`infer`/`export` refuses cleanly.
@@ -33,6 +33,7 @@ Owns all `sati.*` modules, including the Honbu project spine (`sati.project`), s
 - Tile-cut boxes (`openspec/specs/slicing-and-recombination`): `tiling.slice_cut` (2 level px) marks slice predictions on an interior slice border; `recombination.prefer_whole_boxes` gives a cut winner the best uncut member's box, else the growth-bounded envelope, whose cut status is `tiling.box_cut_by_slices` (per side: cut unless a contributor extends past it); `recombination.drop_tile_edge_boxes` (requires it) drops still-cut finals in `recombine_counted` (`Recombination.edge_dropped`). Both booleans are hashed unconditionally in `recombination_hash` (`RECOMBINATION_HASH_VERSION = "5"`).
 - Overlay annotations carry `det_id` (reading-order rank, `render.reading_order_ids`) and `category_initial` for numbered label templates.
 - Coordinates: half-open `xyxy`, top-left origin, everywhere.
+- Image decoding ignores EXIF orientation; pixels, header dimensions, and annotations use the stored image orientation.
 
 ## Work Guidance
 

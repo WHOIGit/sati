@@ -22,7 +22,7 @@ overrides under `./configs/` with `sati init`:
 sati init
 
 # Prepare the reusable dataset product named by a config (positional [CONFIG] or -c/--config).
-sati prepare experiment=v1/manual/baseline
+sati prepare experiment/v1/manual/baseline
 sati prepare configs/my_experiment.yaml
 
 # Train it, with ordinary Hydra inline overrides (or fork/resume a prior run).

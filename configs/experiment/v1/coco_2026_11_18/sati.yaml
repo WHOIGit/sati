@@ -12,6 +12,8 @@ defaults:
   - /slicing: default
   - /recombination: default
   - /prediction: default
+  - /evaluation: default
+  - /rendering: default
   - /training: default
   - _self_
 
@@ -28,8 +30,8 @@ model:
   num_classes: 4
   imgsz: null
 
-prepare_outputs:
-  dir_template: "/home/sidney/Projects/SIBERT/SCRATCH/yolo-2026-11-18/prepared/{data.prepared.prepared_dataset_id}"
+# Override via `prepared_cache_root=...` if storing prepared datasets elsewhere.
+prepared_cache_root: /home/sidney/Projects/SIBERT/SCRATCH/yolo-2026-11-18/prepared
 
 slicing:
   nominal_slice_size: 1024

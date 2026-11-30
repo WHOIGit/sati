@@ -31,14 +31,13 @@ dependencies = [
 # Pinned range per DESIGN-DOC-v1 §7 NOTE; the coordinate-contract tripwire test guards it.
 ultralytics = ["ultralytics>=8.3,<9"]
 # synth_dataset_builder stage-1 extras beyond core (numpy/opencv/shapely/typer/rich/
-# pyarrow/pydantic/PyYAML are already core deps). See DESIGN-DOC-SYNTH §10.
+# pyarrow/pydantic/PyYAML/pycocotools are already core deps). See DESIGN-DOC-SYNTH §10.
 synth = [
     "scikit-image>=0.24",
-    "pycocotools>=2.0.8",
 ]
 # Detection-overlay rendering (infer-render-artifacts D7). Deliberately NOT a core
-# dependency: it brings pillow/pycocotools/tabulate/tqdm, which no other code path
-# needs, and `prepare`/`train`/`infer`-without-rendering must work without them.
+# dependency: it brings pillow/tabulate/tqdm, which no other code path needs, and
+# `prepare`/`train`/`infer`-without-rendering must work without them.
 # coconut-crab is not on PyPI, so this is a direct git reference; the Nix dev shell
 # installs it from the pinned `coconut-crab` flake input instead (flake.nix).
 render = [

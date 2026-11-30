@@ -23,7 +23,8 @@ import numpy as np
 
 from sati.backends import Backend, UltralyticsBackend
 from sati.config_schemas import RootConfig
-from sati.errors import MissingDependencyError
+from sati.errors import CheckpointContractError, MissingDependencyError
+from sati.hashing import class_mapping_hash
 
 if TYPE_CHECKING:
     from sati.checkpoints import InferenceContract
@@ -46,6 +47,7 @@ from sati.manifests import (
     read_metadata_sidecar,
     write_manifest,
 )
+from sati.render import artifacts_enabled, render_frame
 from sati.tiling import box_iou
 
 EVAL_SPLIT = "validation"
@@ -233,6 +235,16 @@ def execute_eval(
     prepared_meta = read_metadata_sidecar(manifests_dir)
     class_mapping = {int(k): v for k, v in prepared_meta.class_mapping.items()}
 
+    if contract is not None:
+        prepared_cm_hash = class_mapping_hash(class_mapping)
+        contract_cm_hash = contract.hashes["class_mapping_hash"]
+        if prepared_cm_hash != contract_cm_hash:
+            raise CheckpointContractError(
+                "checkpoint class_mapping_hash does not match prepared dataset class mapping: "
+                f"checkpoint has {contract.class_mapping!r} ({contract_cm_hash}), "
+                f"prepared dataset has {prepared_meta.class_mapping!r} ({prepared_cm_hash})"
+            )
+
     frames = [r for r in fullframes.to_pylist() if r["dataset_split"] == EVAL_SPLIT]
     if not frames:
         raise IngestError(f"prepared dataset has no '{EVAL_SPLIT}' frames")
@@ -258,6 +270,9 @@ def execute_eval(
         trained_preprocessing_hash=trained.value if trained else None,
     )
 
+    render = artifacts_enabled(cfg, "eval")
+    artifacts_dir = cfg.eval_outputs.artifacts.dir
+
     rows: list[dict] = []
     dt_by_frame: dict[str, list[dict]] = {}
     for frame in frames:  # sequential: one frame + stack in memory
@@ -273,6 +288,15 @@ def execute_eval(
                 source_uri=frame["source_uri"],
             )
         )
+        if render and artifacts_dir is not None:
+            render_frame(
+                inference,
+                pixels,
+                cfg=cfg,
+                class_names=class_mapping,
+                artifacts_dir=artifacts_dir,
+                pyramid=inference.pyramid,
+            )
         dt_by_frame[frame["fullframe_id"]] = [
             {"bbox_xyxy": list(d.bbox_fullres_xyxy), "score": d.score, "class_id": d.class_id}
             for d in inference.final_detections

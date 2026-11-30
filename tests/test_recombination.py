@@ -649,3 +649,87 @@ def test_drop_tile_edge_boxes_hashes_final_scope_only_when_on():
     on = RC_DROP
     assert recombination_hash(base, "level_merge") == recombination_hash(on, "level_merge")
     assert recombination_hash(base, "final_merge") != recombination_hash(on, "final_merge")
+
+
+def test_cross_level_stitched_envelope_remains_cut_when_border_unseen():
+    """Stage-2 stitched cut-only cluster stays cut when no slice extends past the cut border."""
+    plan = plan_frame(
+        (4096, 2048),
+        SlicingConfig(nominal_slice_size=1024, overlap_ratio=0.0, max_levels=2),
+    )
+    # Level 0 (4096x2048): slice at (1024, 0) covers full-res x in [1024, 2048].
+    # Level 1 (2048x1024): slice at (0, 0) covers full-res x in [0, 2048].
+    # Both end at x=2048 (< 4096), so neither slice saw past the object's right edge.
+    lvl0_slice = next(s for s in plan.slices if s.level == 0 and s.slice_xy == (1024, 0))
+    lvl1_slice = next(s for s in plan.slices if s.level == 1 and s.slice_xy == (0, 0))
+    preds = [
+        # full-res [1724, 100, 2048, 400] (cut on right at 2048)
+        SlicePrediction(lvl0_slice.slice_id, 0, (700.0, 100.0, 1024.0, 400.0), 0.9, 0),
+        # full-res [1600, 100, 2048, 400] (cut on right at 2048); IoS = 1.0
+        SlicePrediction(lvl1_slice.slice_id, 1, (800.0, 50.0, 1024.0, 200.0), 0.8, 0),
+    ]
+    kept = recombine_counted(preds, plan, RC_WHOLE)
+    (det,) = kept.final_detections
+    assert det.bbox_fullres_xyxy == pytest.approx((1600.0, 100.0, 2048.0, 400.0))
+    assert det.source_levels == (0, 1)
+    assert det.cut is True
+
+    dropped = recombine_counted(preds, plan, RC_DROP)
+    assert dropped.edge_dropped == 1
+    assert dropped.final_detections == ()
+
+
+def test_cross_level_stitched_envelope_is_kept_when_slices_clear_all_sides():
+    """Stage-2 stitched cut-only cluster is uncut when contributors extend past every side."""
+    plan = plan_frame(
+        (4096, 2048),
+        SlicingConfig(nominal_slice_size=1024, overlap_ratio=0.2, max_levels=2),
+    )
+    # Level 1 slice (0, 0) covers full-res x in [0, 2048], y in [0, 2048].
+    # Level 0 slice (1640, 0) covers full-res x in [1640, 2664], y in [0, 1024].
+    lvl1_slice = next(s for s in plan.slices if s.level == 1 and s.slice_xy == (0, 0))
+    lvl0_slice = next(s for s in plan.slices if s.level == 0 and s.slice_xy == (1640, 0))
+    preds = [
+        # full-res [1600, 100, 2048, 400], cut on right at 2048
+        SlicePrediction(lvl1_slice.slice_id, 1, (800.0, 50.0, 1024.0, 200.0), 0.9, 0),
+        # full-res [1640, 100, 2100, 400], cut on left at 1640; IoS = 408/448 > 0.8
+        SlicePrediction(lvl0_slice.slice_id, 0, (0.0, 100.0, 460.0, 400.0), 0.8, 0),
+    ]
+    result = recombine_counted(preds, plan, RC_DROP)
+    assert result.edge_dropped == 0
+    (det,) = result.final_detections
+    assert det.bbox_fullres_xyxy == pytest.approx((1600.0, 100.0, 2100.0, 400.0))
+    assert det.source_levels == (0, 1)
+    assert det.cut is False
+
+
+def test_box_cut_by_slices_fullres_matches_single_level_and_empty_fallback():
+    """Single-level full-res check agrees with box_cut_by_slices; empty specs fall back to False."""
+    from sati.tiling import LevelDetection, box_cut_by_slices, box_cut_by_slices_fullres
+
+    plan = plan_frame(
+        (2048, 4096), SlicingConfig(nominal_slice_size=1024, overlap_ratio=0.2)
+    )
+    lv1 = plan.level(1)  # 1024x2048, scale 0.5 -> sx=2, sy=2
+    upper = next(s for s in plan.slices if s.level == 1 and s.slice_xy[1] == 0)
+    lower = next(s for s in plan.slices if s.level == 1 and s.slice_xy[1] == 820)
+    sx, sy = plan.fullres_wh[0] / lv1.width, plan.fullres_wh[1] / lv1.height
+    for box_lvl in (
+        (100.0, 820.0, 200.0, 1300.0),
+        (100.0, 100.0, 200.0, 300.0),
+        (0.0, 0.0, 50.0, 50.0),
+        (100.0, 900.0, 200.0, 1024.0),
+    ):
+        box_fr = (box_lvl[0] * sx, box_lvl[1] * sy, box_lvl[2] * sx, box_lvl[3] * sy)
+        for specs in ([lower], [upper], [upper, lower]):
+            assert box_cut_by_slices_fullres(box_fr, specs, plan) == box_cut_by_slices(
+                box_lvl, specs, lv1
+            )
+
+    # Hand-constructed LevelDetections with empty source_slice_ids safely resolve cut=False
+    synthetic = [
+        LevelDetection(0, (100.0, 100.0, 500.0, 300.0), 0.9, 0, (), (0,), cut=True),
+        LevelDetection(1, (60.0, 50.0, 300.0, 150.0), 0.8, 0, (), (0,), cut=True),
+    ]
+    (final,) = merge_cross_level(synthetic, plan, RC_WHOLE)
+    assert final.cut is False

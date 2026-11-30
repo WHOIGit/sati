@@ -15,4 +15,5 @@ flipud: 0.0
 fliplr: 0.0
 mosaic: 0.0
 close_mosaic: 0
+auto_augment: null
 erasing: 0.0

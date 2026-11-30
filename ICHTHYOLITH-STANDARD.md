@@ -38,11 +38,12 @@ dataset, copy it to `configs/experiment/v1/<dataset>/` and change `data.source`.
 
 ```bash
 cd sati && nix develop
-sati infer experiment=v1/coco_2026_11_18/standard \
-  infer_outputs.dir=<out> --checkpoint <run>/checkpoints/best.<hash>.pt --input <images>
+sati infer -c configs/experiment/v1/coco_2026_11_18/standard.yaml \
+  output_root=<root> infer_outputs.dir=<out> infer_outputs.dir_template=null \
+  --checkpoint <run>/checkpoints/best.<hash>.pt --input <images>
 ```
 
-Results:
+Results (under `<root>/<out>`, or `./runs/<out>` when `output_root` is omitted):
 
 - `<out>/results/predictions.parquet`: the detected ROIs. `final_merge` rows
   are the standard result (tile-edge boxes already removed): full-res
@@ -61,9 +62,9 @@ Long runs: launch detached (`setsid nohup ...`) so they survive session ends.
 - Class-agnostic intersection-over-smaller merging can absorb a small object
   lying inside the bounding box of a long diagonal one (seen in U1553 95
   N1of1): one of the two loses its box.
-- `sati eval` of an existing checkpoint under a different experiment name or
-  slicing needs `data.prepared.uri=<existing prepared dir>`; the prepared id
-  follows the experiment and slicing config.
+- `sati eval` of an existing checkpoint under a different dataset or slicing
+  config needs `data.prepared.uri=<existing prepared dir>`; `prepared_dataset_id`
+  follows the dataset and slicing config (not `experiment.name`).
 - Current reference model: `SCRATCH/yolo-2026-11-18/2026-11-18_ff-223_sati-s_1-3/
   checkpoints/best.a5b2fe.pt` (trained before these merge settings; merging
   happens at inference, so it is unaffected).

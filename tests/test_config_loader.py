@@ -442,3 +442,87 @@ def test_all_arms_share_dataset_and_move_recombination_identity():
     base, nmm = arms["combo1b"].recombination, arms["combo1b_nmm"].recombination
     assert base.method == "nms" and nmm.method == "greedy_nmm"
     assert base.model_dump(exclude={"method"}) == nmm.model_dump(exclude={"method"})
+
+
+def test_pre_resolve_wraps_validation_error_as_refusal(tmp_path):
+    from honbu.flow import load_config
+
+    from sati.config_loader import pre_resolve_prepared_identity
+    from sati.project import PREPARE
+
+    loaded = load_config(
+        "default",
+        None,
+        overrides=("model.num_classes=0",),
+        project=SATI_PROJECT,
+        command=PREPARE,
+        cwd=tmp_path,
+    )
+    with pytest.raises(RefusalError, match="num_classes"):
+        pre_resolve_prepared_identity(loaded.composed, command=PREPARE, cwd=tmp_path)
+
+
+def test_pre_resolve_slicing_override_keeps_runtime_slicing(tmp_path):
+    import json
+
+    import cv2
+    import numpy as np
+    from honbu.flow import load_config
+
+    from sati.config_loader import pre_resolve_prepared_identity
+    from sati.config_schemas import SlicingConfig
+    from sati.hashing import prepared_dataset_hash, prepared_dataset_id
+    from sati.project import EVAL
+
+    img = np.zeros((140, 180, 3), np.uint8)
+    cv2.imwrite(str(tmp_path / "img1.png"), img)
+    annotations = tmp_path / "annotations.json"
+    annotations.write_text(
+        json.dumps(
+            {
+                "images": [{"id": 1, "file_name": "img1.png", "width": 180, "height": 140}],
+                "annotations": [
+                    {"id": 1, "image_id": 1, "category_id": 1, "bbox": [10, 10, 40, 40]}
+                ],
+                "categories": [{"id": 1, "name": "obj"}],
+            }
+        )
+    )
+    loaded = load_config(
+        "default",
+        None,
+        overrides=(
+            f"data.source.uri={annotations}",
+            f"prepared_cache_root={tmp_path / 'cache'}",
+            "slicing.nominal_slice_size=128",
+            "slicing.overlap_ratio=0.4",
+            "slicing.size_gate_px=4",
+            "slicing.min_area_ratio=0.2",
+        ),
+        project=SATI_PROJECT,
+        command=EVAL,
+        cwd=tmp_path,
+    )
+    trained_slicing = SlicingConfig(
+        nominal_slice_size=128,
+        overlap_ratio=0.2,
+        size_gate_px=4,
+        min_area_ratio=0.2,
+    )
+    populated, identity, injected = pre_resolve_prepared_identity(
+        loaded.composed,
+        command=EVAL,
+        cwd=tmp_path,
+        slicing_override=trained_slicing,
+    )
+    assert injected is True
+    assert populated["slicing"]["overlap_ratio"] == 0.4
+    assert identity.dataset_hash is not None
+    expected_prep_hash = prepared_dataset_hash(identity.dataset_hash, trained_slicing)
+    expected_prep_id = prepared_dataset_id(expected_prep_hash)
+    assert identity.prepared_dataset_hash == expected_prep_hash
+    assert identity.prepared_dataset_id == expected_prep_id
+    assert populated["data"]["prepared"]["prepared_dataset_id"] == expected_prep_id
+    assert Path(populated["data"]["prepared"]["uri"]) == (
+        tmp_path / "cache" / expected_prep_id
+    ).resolve()

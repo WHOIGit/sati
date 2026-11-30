@@ -554,6 +554,60 @@ def box_cut_by_slices(
     )
 
 
+def box_cut_by_slices_fullres(
+    box_fullres: Box,
+    specs: list[SliceSpec],
+    plan: FramePlan,
+    tol: float = CUT_TOLERANCE_PX,
+) -> bool:
+    """Whether a merged full-res box is still cut by any contributing level's tiling.
+
+    Generalizes ``box_cut_by_slices`` across levels: each contributing slice
+    window and its level's ``tol`` are projected to full-res by the same
+    realized scale ``merge_cross_level_counted`` uses. A side is cut unless it
+    is within tolerance of the full-res frame border or a contributing slice
+    reaches past it (or reaches the frame border within its own tolerance).
+    When all contributors belong to one level this reduces to
+    ``box_cut_by_slices`` in that level's coordinates.
+    """
+    if not specs:
+        return False
+    fullres_w, fullres_h = plan.fullres_wh
+    x1, y1, x2, y2 = box_fullres
+    windows: list[tuple[SliceSpec, Level, float, float, float, float, float, float]] = []
+    for spec in specs:
+        lv = plan.level(spec.level)
+        sx = fullres_w / lv.width
+        sy = fullres_h / lv.height
+        wx0 = spec.slice_xy[0] * sx
+        wy0 = spec.slice_xy[1] * sy
+        wx1 = (spec.slice_xy[0] + spec.slice_wh[0]) * sx
+        wy1 = (spec.slice_xy[1] + spec.slice_wh[1]) * sy
+        windows.append((spec, lv, wx0, wy0, wx1, wy1, tol * sx, tol * sy))
+
+    min_tol_x = min(w[6] for w in windows)
+    min_tol_y = min(w[7] for w in windows)
+    cleared_l = x1 <= min_tol_x or any(
+        (spec.slice_xy[0] == 0 and x1 <= tx) or wx0 < x1 - tx
+        for spec, _, wx0, _, _, _, tx, _ in windows
+    )
+    cleared_t = y1 <= min_tol_y or any(
+        (spec.slice_xy[1] == 0 and y1 <= ty) or wy0 < y1 - ty
+        for spec, _, _, wy0, _, _, _, ty in windows
+    )
+    cleared_r = x2 >= fullres_w - min_tol_x or any(
+        (spec.slice_xy[0] + spec.slice_wh[0] == lv.width and x2 >= fullres_w - tx)
+        or wx1 > x2 + tx
+        for spec, lv, _, _, wx1, _, tx, _ in windows
+    )
+    cleared_b = y2 >= fullres_h - min_tol_y or any(
+        (spec.slice_xy[1] + spec.slice_wh[1] == lv.height and y2 >= fullres_h - ty)
+        or wy1 > y2 + ty
+        for spec, lv, _, _, _, wy1, _, ty in windows
+    )
+    return not (cleared_l and cleared_t and cleared_r and cleared_b)
+
+
 def cluster_box(
     boxes: list[Box],
     scores: list[float],
@@ -701,11 +755,16 @@ def merge_cross_level_counted(
         recombination.class_agnostic,
         recombination.match_metric,
     )
+    slices_by_id = {s.slice_id: s for s in plan.slices}
     finals: list[FinalDetection] = []
     capped = 0
     for winner, matched in clusters:
         box, blocked, is_cut = cluster_box(boxes, scores, cut, winner, matched, recombination)
         capped += blocked
+        if is_cut is None:  # stitched envelope: cut only where no contributor saw past it
+            slice_ids = {sid for k in (winner, *matched) for sid in dets[k].source_slice_ids}
+            specs = [slices_by_id[sid] for sid in slice_ids if sid in slices_by_id]
+            is_cut = box_cut_by_slices_fullres(box, specs, plan)
         # every class already absorbed by any cluster member, not just its winner
         absorbed = {c for k in (winner, *matched) for c in dets[k].merged_class_ids}
         finals.append(
@@ -718,8 +777,7 @@ def merge_cross_level_counted(
                     dets[winner].class_id,
                     *sorted(absorbed - {dets[winner].class_id}),
                 ),
-                # a cross-level envelope (None) spans levels; no single tile grid cuts it
-                cut=bool(is_cut),
+                cut=is_cut,
             )
         )
     return tuple(finals), capped
@@ -759,8 +817,8 @@ def recombine_counted(
 
     The count is what makes under-restoration observable: a fragment smaller than
     ``1 / max_merge_growth`` of its object falls back to suppression instead of
-    being restored, and without a count that is invisible. Always zero under
-    ``method: nms``.
+    being restored, and without a count that is invisible. Zero under
+    ``method: nms`` unless ``prefer_whole_boxes`` stitches a cut-only cluster.
     """
     level_detections, within = merge_within_level_counted(predictions, plan, recombination)
     finals, cross = merge_cross_level_counted(level_detections, plan, recombination)

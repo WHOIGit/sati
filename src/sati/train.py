@@ -18,7 +18,7 @@ from sati.checkpoints import (
 )
 from sati.config_schemas import RootConfig
 from sati.errors import SatiError
-from sati.hashing import preprocessing_hash
+from sati.hashing import prepared_dataset_hash, preprocessing_hash
 from sati.manifests import read_metadata_sidecar
 
 if TYPE_CHECKING:
@@ -64,6 +64,12 @@ def check_prepared_gate(data_yaml: Path, cfg: RootConfig) -> None:
         for name in expected
         if expected[name] is not None and expected[name] != observed[name]
     ]
+    recomputed_prepared = prepared_dataset_hash(observed["dataset_hash"], cfg.slicing)
+    if recomputed_prepared != observed["prepared_dataset_hash"]:
+        mismatches.append(
+            "prepared_dataset_hash (from cfg.slicing): "
+            f"expected {recomputed_prepared}, observed {observed['prepared_dataset_hash']}"
+        )
     if mismatches:
         raise TrainRefusedError(
             "prepared product compatibility mismatch — " + "; ".join(mismatches)
@@ -148,7 +154,12 @@ def summarize_training_csv(
             score_col = candidate
             break
     if score_col is not None:
-        best_row = max(rows, key=lambda r: _parse_float(r.get(score_col)) or float("-inf"))
+        best_row = max(
+            rows,
+            key=lambda r: (
+                val if (val := _parse_float(r.get(score_col))) is not None else float("-inf")
+            ),
+        )
     else:
         best_row = rows[-1]
 
@@ -208,8 +219,14 @@ def _resolve_resume_checkpoint(run: Run) -> Path | None:
     if ckpt_dir is not None and (ckpt_dir / "checkpoint_metadata.json").is_file():
         return canonical_last_checkpoint(cfg)
 
-    # If `fit` started in an earlier invocation without ever registering a
-    # checkpoint, refuse loudly rather than silently restarting from scratch.
+    backend_dir = cfg.training_outputs.backend.dir
+    if backend_dir is not None:
+        native_last = backend_dir / "ultralytics" / "weights" / "last.pt"
+        if native_last.is_file():
+            return native_last
+
+    # If `fit` started in an earlier invocation without producing any checkpoint,
+    # refuse loudly rather than silently restarting from scratch.
     fit_starts = sum(
         1
         for entry in run.manifest.data.get("timeline", ())
@@ -217,7 +234,8 @@ def _resolve_resume_checkpoint(run: Run) -> Path | None:
     )
     if fit_starts > 1:
         raise TrainRefusedError(
-            "resume requires a registered last_checkpoint artifact from the interrupted fit step"
+            "resume requires a registered last_checkpoint artifact or native Ultralytics "
+            "weights/last.pt from the interrupted fit step"
         )
     return None
 

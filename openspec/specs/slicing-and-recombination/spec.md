@@ -52,13 +52,12 @@ the full-resolution frame.
 - **THEN** the emitted slice is not upscaled from that coarse level's pixels
 
 ### Requirement: Two-stage recombination strategies
-The system SHALL confidence-filter detections, match them within each level, then
-map winners to full resolution and match across levels. Each stage SHALL select
-cluster winners by score with a deterministic tie-break, and SHALL either
-discard the non-winning members (`nms`) or replace the winner's box with the
-axis-aligned envelope of the whole cluster (`greedy_nmm`), keeping the winner's
-score and class in both modes. The default method SHALL be `nms`; merging SHALL be
-available as a selectable option.
+The system SHALL confidence-filter detections, match within each level, then map
+winners to full resolution and match across levels. Each stage SHALL pick
+cluster winners by score with a deterministic tie-break, either discarding
+non-winners (`nms`, default) or replacing the winner's box with the cluster
+envelope (`greedy_nmm`, selectable), preserving the winner's score and class in
+both modes.
 
 #### Scenario: Fragment outranks whole detection
 - **WHEN** a slice-clipped fragment and the whole detection of the same object

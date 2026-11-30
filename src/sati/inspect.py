@@ -52,13 +52,7 @@ from rich.table import Table
 from sati.checkpoints import read_checkpoint_metadata
 from sati.config_schemas import CommandName, RootConfig
 from sati.errors import SatiError
-from sati.hashing import (
-    checkpoint_hash,
-    config_hash,
-    model_config_hash,
-    preprocessing_hash,
-    target_schema_hash,
-)
+from sati.hashing import checkpoint_hash
 from sati.manifests import (
     ANNOTATIONS_SCHEMA,
     FULLFRAMES_SCHEMA,
@@ -145,20 +139,21 @@ def summarize_config(
             "resolved": target.portable.model_dump(mode="json", exclude_none=False),
         }
     active_cmd: CommandName = command or "train"
+    cmd_spec = COMMAND_REGISTRY.get(active_cmd)
     active_dir = target.output_for(active_cmd).dir
+    computed = HASH_REGISTRY.compute(
+        {"config": target, "command": active_cmd},
+        only=tuple(cmd_spec.hashes) or None,
+        input_reading=False,
+    )
     return {
         "valid": True,
         "command": active_cmd,
         "run_id": target.runtime.run_id,
         "config_id": target.runtime.config_id,
         "active_output": str(active_dir) if active_dir is not None else None,
-        "hashes": {
-            "config_hash": config_hash(target, active_cmd),
-            "target_schema_hash": target_schema_hash(target),
-            "model_config_hash": model_config_hash(target.model),
-            "preprocessing_hash": preprocessing_hash(target.slicing),
-        },
-        "deferred": list(HASH_REGISTRY.deferred_names),
+        "hashes": {name: entry.value for name, entry in computed.entries.items()},
+        "deferred": list(computed.deferred),
         "resolved": target.model_dump(mode="json", exclude_none=False),
     }
 
@@ -690,6 +685,24 @@ def _to_compare_operand(
     )
 
 
+def _is_deferred_prepare_template_error(
+    selected_command: CommandName,
+    composed: Mapping[str, Any],
+    exc: TemplateError,
+) -> bool:
+    """True only when prepare/convert target templating failed on an unset data.prepared.* field."""
+    if selected_command not in {"prepare", "convert"}:
+        return False
+    message = str(exc)
+    if "'data.prepared." not in message or " is null" not in message:
+        return False
+    prepare_outputs = composed.get("prepare_outputs")
+    if isinstance(prepare_outputs, Mapping) and "dir_template" in prepare_outputs:
+        dir_template = prepare_outputs["dir_template"]
+        return isinstance(dir_template, str) and "data.prepared." in dir_template
+    return True
+
+
 @inspect_app.command("config", context_settings=HYDRA_CONTEXT_SETTINGS)
 def inspect_config(
     ctx: typer.Context,
@@ -748,10 +761,10 @@ def inspect_config(
                 replay=loaded.replay,
                 overrides=loaded.overrides,
             )
-        except TemplateError:
-            if selected_command not in {"prepare", "convert"}:
+        except TemplateError as exc:
+            if not _is_deferred_prepare_template_error(selected_command, loaded.composed, exc):
                 raise
-            # Dataset-derived prepared_dataset_id is deferred during read-only inspection.
+            # Dataset-derived data.prepared.* tokens are deferred during read-only inspection.
             targetless = CommandSpec(
                 name=cmd_spec.name,
                 target=None,

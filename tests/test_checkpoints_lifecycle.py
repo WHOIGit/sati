@@ -13,19 +13,24 @@ from honbu import RefusalError
 from honbu.core.targets import prepare_target, validate_destructive_target
 from honbu.flow import Manifest, open_run
 
+import sati
 from sati.backends import BackendTrainingArtifacts
 from sati.checkpoints import (
+    apply_inference_contract,
     build_inference_contract,
+    embed_inference_contract,
     extract_inference_contract,
     finalize_checkpoint,
     read_checkpoint_metadata,
     write_checkpoint_metadata,
 )
 from sati.config_loader import resolve_configuration
+from sati.errors import CheckpointContractError
 from sati.hashing import (
     checkpoint_hash,
     class_mapping_hash,
     class_mapping_hash_full_source,
+    prepared_dataset_hash,
     preprocessing_hash,
 )
 from sati.manifests import (
@@ -61,6 +66,7 @@ def test_checkpoint_contract_embed_hash_name_and_torch_free_metadata(tmp_path):
     source = tmp_path / "native.pt"
     torch.save({"model": {"weight": torch.tensor([1.0])}}, source)
     contract = build_inference_contract(cfg, class_mapping={0: "ring", 1: "spiral"})
+    assert contract.sati_version == sati.__version__
     artifact, digest = finalize_checkpoint(
         source,
         role="best",
@@ -112,6 +118,8 @@ def test_resume_refuses_completed_and_config_drift_and_continues_failed_run(tmp_
     yolo = prepared / "yolo"
     yolo.mkdir(parents=True)
     _, probe_res, _ = _resolution(tmp_path)
+    dataset_digest = "sha256:" + "d" * 64
+    prepared_digest = prepared_dataset_hash(dataset_digest, probe_res.config.slicing)
     (yolo / "data.yaml").write_text(
         yaml.safe_dump(
             {
@@ -119,8 +127,8 @@ def test_resume_refuses_completed_and_config_drift_and_continues_failed_run(tmp_
                 "train": "images/training",
                 "val": "images/validation",
                 "names": {0: "ring", 1: "spiral"},
-                "sati_dataset_hash": "sha256:" + "d" * 64,
-                "sati_prepared_dataset_hash": "sha256:" + "p" * 64,
+                "sati_dataset_hash": dataset_digest,
+                "sati_prepared_dataset_hash": prepared_digest,
                 "sati_preprocessing_hash": preprocessing_hash(probe_res.config.slicing),
             }
         )
@@ -134,9 +142,9 @@ def test_resume_refuses_completed_and_config_drift_and_continues_failed_run(tmp_
                     value=class_mapping_hash({0: "ring", 1: "spiral"}),
                     source=class_mapping_hash_full_source({0: "ring", 1: "spiral"}),
                 ),
-                "dataset_hash": HashWithSource(value="sha256:" + "d" * 64, source={"version": "3"}),
+                "dataset_hash": HashWithSource(value=dataset_digest, source={"version": "3"}),
                 "prepared_dataset_hash": HashWithSource(
-                    value="sha256:" + "p" * 64, source={"version": "2"}
+                    value=prepared_digest, source={"version": "2"}
                 ),
             },
         ),
@@ -236,6 +244,170 @@ def test_resume_requires_existing_canonical_last_checkpoint(tmp_path):
     checkpoint = checkpoint_dir / "last.abc123.pt"
     checkpoint.write_bytes(b"last")
     assert canonical_last_checkpoint(cfg) == checkpoint
+
+
+def _write_fake_prepared_for_lifecycle(tmp_path):
+    prepared = tmp_path / "prepared"
+    yolo = prepared / "yolo"
+    yolo.mkdir(parents=True, exist_ok=True)
+    _, probe_res, _ = _resolution(tmp_path)
+    dataset_digest = "sha256:" + "d" * 64
+    prepared_digest = prepared_dataset_hash(dataset_digest, probe_res.config.slicing)
+    (yolo / "data.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "path": str(yolo),
+                "train": "images/training",
+                "val": "images/validation",
+                "names": {0: "ring", 1: "spiral"},
+                "sati_dataset_hash": dataset_digest,
+                "sati_prepared_dataset_hash": prepared_digest,
+                "sati_preprocessing_hash": preprocessing_hash(probe_res.config.slicing),
+            }
+        )
+    )
+    write_metadata_sidecar(
+        ManifestMetadata(
+            schema_version=SCHEMA_VERSION,
+            class_mapping={"0": "ring", "1": "spiral"},
+            hashes={
+                "class_mapping_hash": HashWithSource(
+                    value=class_mapping_hash({0: "ring", 1: "spiral"}),
+                    source=class_mapping_hash_full_source({0: "ring", 1: "spiral"}),
+                ),
+                "dataset_hash": HashWithSource(value=dataset_digest, source={"version": "3"}),
+                "prepared_dataset_hash": HashWithSource(
+                    value=prepared_digest, source={"version": "2"}
+                ),
+            },
+        ),
+        prepared / "manifests",
+    )
+
+
+def test_resume_interrupted_fit_uses_native_last_pt_and_refuses_without_checkpoint(
+    tmp_path, monkeypatch
+):
+    _write_fake_prepared_for_lifecycle(tmp_path)
+
+    def fake_finalize(source, *, role, output_dir, contract):
+        output_dir.mkdir(parents=True, exist_ok=True)
+        digest = "sha256:" + (role[0] * 64)
+        destination = output_dir / f"{role}.{digest[-6:]}.pt"
+        shutil.copy2(source, destination)
+        return destination, digest
+
+    monkeypatch.setattr("sati.train.finalize_checkpoint", fake_finalize)
+
+    # 1. Interrupted fit writes native backend/ultralytics/weights/last.pt and crashes.
+    class InterruptedFitBackend:
+        def __init__(self):
+            self.resume_args = []
+
+        def train(self, data_yaml, cfg, *, resume_from=None):
+            self.resume_args.append(resume_from)
+            root = cfg.training_outputs.backend.dir / "ultralytics"
+            weights = root / "weights"
+            weights.mkdir(parents=True, exist_ok=True)
+            last = weights / "last.pt"
+            if len(self.resume_args) == 1:
+                last.write_bytes(b"native-last-epoch-1")
+                raise RuntimeError("interrupted mid-fit")
+            best = weights / "best.pt"
+            best.write_bytes(b"best")
+            last.write_bytes(b"last")
+            (root / "results.csv").write_text("epoch,metrics/mAP50(B)\n0,0.4\n1,0.6\n")
+            return BackendTrainingArtifacts(root=root, best=best, last=last)
+
+    loaded, res, _ = _resolution(tmp_path)
+    backend = InterruptedFitBackend()
+    with pytest.raises(RuntimeError, match="interrupted mid-fit"):
+        with open_run(res, composed=loaded.composed, project=SATI_PROJECT, argv_text="train") as run:
+            execute_train_run(run, backend=backend)
+
+    run_dir = tmp_path / "run"
+    expected_native_last = run_dir / "backend" / "ultralytics" / "weights" / "last.pt"
+    assert expected_native_last.is_file()
+    assert Manifest.load(run_dir).state == "failed"
+
+    replayed_loaded, replayed_res, _ = resolve_configuration(
+        command="train", resolved=run_dir, base_dir=tmp_path
+    )
+    with open_run(
+        replayed_res,
+        composed=replayed_loaded.composed,
+        project=SATI_PROJECT,
+        resume=True,
+    ) as run:
+        ckpt, _ = execute_train_run(run, backend=backend)
+
+    assert backend.resume_args == [None, expected_native_last]
+    assert ckpt.is_file()
+    assert Manifest.load(run_dir).state == "completed"
+
+    # 2. Interrupted fit that never produced any checkpoint still refuses on resume.
+    class CrashBeforeCheckpointBackend:
+        def train(self, data_yaml, cfg, *, resume_from=None):
+            raise RuntimeError("crashed before first checkpoint")
+
+    loaded_no_ckpt, res_no_ckpt, _ = _resolution(
+        tmp_path, extra=["training_outputs.dir=run_no_ckpt"]
+    )
+    crash_backend = CrashBeforeCheckpointBackend()
+    with pytest.raises(RuntimeError, match="crashed before first checkpoint"):
+        with open_run(
+            res_no_ckpt,
+            composed=loaded_no_ckpt.composed,
+            project=SATI_PROJECT,
+            argv_text="train",
+        ) as run:
+            execute_train_run(run, backend=crash_backend)
+
+    no_ckpt_dir = tmp_path / "run_no_ckpt"
+    reloaded_no_ckpt, res_no_ckpt_replay, _ = resolve_configuration(
+        command="train", resolved=no_ckpt_dir, base_dir=tmp_path
+    )
+    with pytest.raises(TrainRefusedError, match="last_checkpoint"):
+        with open_run(
+            res_no_ckpt_replay,
+            composed=reloaded_no_ckpt.composed,
+            project=SATI_PROJECT,
+            resume=True,
+        ) as run:
+            execute_train_run(run, backend=crash_backend)
+
+
+def test_apply_inference_contract_rejects_tampered_class_mapping_hash(tmp_path):
+    torch = pytest.importorskip("torch")
+    _, res, _ = _resolution(tmp_path)
+    cfg = res.config
+    source = tmp_path / "native.pt"
+    torch.save({"model": {"weight": torch.tensor([1.0])}}, source)
+    contract = build_inference_contract(cfg, class_mapping={0: "ring", 1: "spiral"})
+    tampered = contract.model_copy(
+        update={
+            "hashes": {
+                **contract.hashes,
+                "class_mapping_hash": "sha256:" + "0" * 64,
+            }
+        }
+    )
+    embed_inference_contract(source, tampered)
+
+    _, infer_res, _ = resolve_configuration(
+        [
+            "data.source.uri=unused.json",
+            "model.num_classes=2",
+            f"output_root={tmp_path}",
+        ],
+        command="infer",
+        base_dir=tmp_path,
+    )
+    with pytest.raises(
+        CheckpointContractError,
+        match="checkpoint class_mapping_hash failed verification",
+    ):
+        apply_inference_contract(infer_res.config, source)
 
 
 @pytest.mark.skipif(

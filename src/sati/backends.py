@@ -14,9 +14,11 @@ invisibly ahead of recombination, so a library change could move detections with
 no config or hash difference. ``config.prediction`` now pins them — see
 DESIGN-DOC-v1 §7.
 
-Augmentation: omitted ``training.yolo_augment.*`` fields leave stock
-Ultralytics defaults in force; explicit fields are passed through to
-``YOLO.train`` for controlled ablations.
+Augmentation: SATI defaults all ``training.yolo_augment.*`` knobs to off
+(``0.0`` / ``0``; ``auto_augment`` stays ``None``). Explicit values override
+those defaults, ``null`` defers a knob to Ultralytics' own default, and
+composing ``augmentation/ultralytics`` reproduces stock Ultralytics
+augmentation.
 """
 
 from __future__ import annotations

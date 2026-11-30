@@ -5,3 +5,5 @@ cross_level_threshold: 0.8
 max_merge_growth: 8.0
 confidence_threshold: 0.05
 class_agnostic: true
+prefer_whole_boxes: false
+drop_tile_edge_boxes: false

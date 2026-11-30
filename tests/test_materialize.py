@@ -12,6 +12,7 @@ from sati.config_schemas import SlicingConfig, StartThenGeometricLevelPolicyConf
 from sati.hashing import preprocessing_hash
 from sati.io import IngestError, ingest_coco
 from sati.manifests import (
+    FULLFRAMES_SCHEMA,
     SLICE_ANNOTATIONS_SCHEMA,
     SLICES_SCHEMA,
     read_manifest,
@@ -257,3 +258,89 @@ def test_write_data_yaml_standalone(tmp_path):
     path = write_data_yaml(tmp_path / "d", {0: "a"}, cfg.slicing)
     spec = yaml.safe_load(path.read_text())
     assert spec["path"].endswith("yolo")
+
+
+def test_materialize_records_grayscale_color_mode_and_reusable_hash(tmp_path):
+    from honbu.flow import load_config, open_run, resolve as honbu_resolve
+
+    from sati.config_loader import pre_resolve_prepared_identity, prepared_product_reusable
+    from sati.materialize import execute_prepare
+    from sati.project import PREPARE, SATI_PROJECT
+
+    # 1-channel grayscale PNG, 3-channel gray-valued PNG (R==G==B), and true RGB PNG
+    cv2.imwrite(str(tmp_path / "gray1.png"), np.full((128, 128), 100, np.uint8))
+    cv2.imwrite(str(tmp_path / "gray3.png"), np.full((128, 128, 3), 80, np.uint8))
+    cv2.imwrite(
+        str(tmp_path / "color.png"),
+        cv2.cvtColor(_gradient(128, 128), cv2.COLOR_RGB2BGR),
+    )
+    anns = tmp_path / "anns.json"
+    anns.write_text(
+        json.dumps(
+            {
+                "images": [
+                    {"id": 1, "file_name": "gray1.png", "width": 128, "height": 128},
+                    {"id": 2, "file_name": "gray3.png", "width": 128, "height": 128},
+                    {"id": 3, "file_name": "color.png", "width": 128, "height": 128},
+                ],
+                "annotations": [
+                    {"id": 1, "image_id": 1, "category_id": 1, "bbox": [10, 10, 30, 30]},
+                    {"id": 2, "image_id": 2, "category_id": 1, "bbox": [10, 10, 30, 30]},
+                    {"id": 3, "image_id": 3, "category_id": 1, "bbox": [10, 10, 30, 30]},
+                ],
+                "categories": [{"id": 1, "name": "ring"}],
+            }
+        )
+    )
+
+    loaded = load_config(
+        "default",
+        overrides=[
+            f"data.source.uri={anns}",
+            "model.num_classes=1",
+            "slicing.nominal_slice_size=128",
+            f"output_root={tmp_path / 'runs'}",
+            "prepare_outputs.dir=prep",
+            "prepare_outputs.dir_template=null",
+        ],
+        project=SATI_PROJECT,
+        command=PREPARE,
+        cwd=tmp_path,
+    )
+    resolve_mapping, identity, injected = pre_resolve_prepared_identity(
+        loaded.composed,
+        command=PREPARE,
+        cwd=tmp_path,
+    )
+    assert injected
+    # Header-only ingest detects 1-channel grayscale before pixel decode
+    ingested_modes = {f.fullframe_id: f.color_mode for f in identity.dataset.frames}
+    assert ingested_modes == {"1": "grayscale", "2": "RGB", "3": "RGB"}
+
+    res = honbu_resolve(
+        resolve_mapping,
+        command=PREPARE,
+        project=SATI_PROJECT,
+        cwd=tmp_path,
+        replay=True,
+    )
+    with open_run(res, composed=loaded.composed, project=SATI_PROJECT, argv_text="prepare") as run:
+        root, _ = execute_prepare(run.config, dataset=identity.dataset)
+        run.complete_hash("dataset_hash", inputs={"dataset_source": identity.dataset_source})
+        run.complete_hash(
+            "prepared_dataset_hash",
+            inputs={"prepared_dataset_source": identity.prepared_dataset_source},
+        )
+        run.complete_hash("class_mapping_hash", inputs={"class_mapping": identity.class_map})
+
+    # fullframes.parquet records pixel-verified color_mode for every frame
+    fullframes = read_manifest(root / "manifests" / "fullframes.parquet", FULLFRAMES_SCHEMA)
+    modes = {row["fullframe_id"]: row["color_mode"] for row in fullframes.to_pylist()}
+    assert modes == {"1": "grayscale", "2": "grayscale", "3": "RGB"}
+
+    # Sidecar and data.yaml hashes match pre_resolve_prepared_identity, and product is reusable
+    meta = read_metadata_sidecar(root / "manifests")
+    assert meta.hashes["dataset_hash"].value == identity.dataset_hash
+    assert meta.hashes["prepared_dataset_hash"].value == identity.prepared_dataset_hash
+    assert all(verify_metadata_hashes(meta).values())
+    assert prepared_product_reusable(root, res.config.data.prepared.prepared_dataset_hash)

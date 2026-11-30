@@ -13,6 +13,7 @@ import pytest
 import yaml
 from honbu import HonbuError, RefusalError
 from honbu.flow import Manifest
+from pydantic import ValidationError
 from typer.testing import CliRunner
 
 import sati.checkpoints as checkpoints_mod
@@ -33,6 +34,9 @@ from sati.hashing import (
     class_mapping_hash_full_source,
     config_hash,
     model_config_hash,
+    prepared_dataset_hash,
+    prepared_dataset_hash_full_source,
+    prepared_dataset_id,
     preprocessing_hash,
 )
 from sati.io import IngestError
@@ -307,11 +311,11 @@ def _create_prepared_and_trained_run(tmp_path: Path, monkeypatch):
     meta_path = prepared_dir / "manifests" / "_metadata.json"
     meta_raw = json.loads(meta_path.read_text())
     d_hash = "sha256:" + "d" * 64
-    p_hash = "sha256:" + "p" * 64
+    p_hash = prepared_dataset_hash(d_hash, prep_cfg.slicing)
     meta_raw["hashes"]["dataset_hash"] = {"value": d_hash, "source": {"version": "3", "stub": "ds"}}
     meta_raw["hashes"]["prepared_dataset_hash"] = {
         "value": p_hash,
-        "source": {"version": "2", "stub": "prep"},
+        "source": prepared_dataset_hash_full_source(d_hash, prep_cfg.slicing),
     }
     meta_raw["hashes"]["class_mapping_hash"] = {
         "value": class_mapping_hash({0: "ring", 1: "spiral"}),
@@ -938,3 +942,341 @@ def test_model_presets_yolo26s_and_yolo26m_compose(tmp_path):
 
     assert len({pair[0] for pair in hashes.values()}) == 3
     assert len({pair[1] for pair in hashes.values()}) == 3
+
+
+# --------------------------------------------------------------------------- #
+# CLI validation refusal, standalone eval reslicing, augment prepared override,
+# convert --to guard & Wave 2 hashes
+# --------------------------------------------------------------------------- #
+
+
+def test_cli_schema_validation_errors_exit_cleanly_with_code_1(tmp_path):
+    dummy_ckpt = tmp_path / "dummy.pt"
+    dummy_ckpt.write_bytes(b"ckpt")
+    dummy_img = tmp_path / "img.png"
+    cv2.imwrite(str(dummy_img), np.zeros((64, 64, 3), np.uint8))
+
+    cases = [
+        (["prepare", "model.num_classes=0"], "num_classes"),
+        (["train", "slicing.overlap_ratio=1.5"], "overlap_ratio"),
+        (
+            ["convert", "--output", str(tmp_path / "conv_out"), "model.num_classes=0"],
+            "num_classes",
+        ),
+        (
+            [
+                "infer",
+                "--checkpoint",
+                str(dummy_ckpt),
+                "--input",
+                str(dummy_img),
+                "recombination.drop_tile_edge_boxes=true",
+            ],
+            "prefer_whole_boxes",
+        ),
+    ]
+    for argv, expected_snippet in cases:
+        res = runner.invoke(app, argv)
+        assert res.exit_code == 1, f"{argv}: {res.output}"
+        assert not isinstance(res.exception, ValidationError), f"{argv}: leaked ValidationError"
+        assert "ValidationError" not in res.output
+        assert "Traceback" not in res.output
+        assert expected_snippet in res.output, f"{argv}: {res.output}"
+
+
+def test_standalone_eval_overridden_slicing_omitted_prepared_uri(tmp_path, monkeypatch):
+    annotations = _write_tiny_coco(tmp_path)
+    split_file = tmp_path / "splits.toml"
+    split_file.write_text('training = ["img1.png"]\nvalidation = ["img2.png"]\n')
+    cache_root = tmp_path / "prepared_cache"
+
+    # 1. Real `sati prepare` into prepared_cache_root
+    r_prep = runner.invoke(
+        app,
+        [
+            "prepare",
+            f"data.source.uri={annotations}",
+            f"data.source.split_file={split_file}",
+            f"prepared_cache_root={cache_root}",
+            "model.num_classes=2",
+            "slicing.nominal_slice_size=128",
+            "slicing.overlap_ratio=0.2",
+            "slicing.size_gate_px=4",
+            "slicing.min_area_ratio=0.2",
+        ],
+    )
+    assert r_prep.exit_code == 0, r_prep.output
+
+    # 2. Train using the prepared cache (omitting data.prepared.uri)
+    contracts: dict[Path, InferenceContract] = {}
+    _setup_torch_free_contract_hooks(monkeypatch, contracts)
+    backend = _FakeCliBackend(tmp_path)
+    monkeypatch.setattr("sati.train.UltralyticsBackend", lambda: backend)
+    monkeypatch.setattr("sati.evaluation.UltralyticsBackend", lambda: backend)
+
+    run_dir = tmp_path / "runs" / "train_from_cache"
+    r_train = runner.invoke(
+        app,
+        [
+            "train",
+            f"data.source.uri={annotations}",
+            f"data.source.split_file={split_file}",
+            f"prepared_cache_root={cache_root}",
+            "model.num_classes=2",
+            "slicing.nominal_slice_size=128",
+            "slicing.overlap_ratio=0.2",
+            "slicing.size_gate_px=4",
+            "slicing.min_area_ratio=0.2",
+            f"output_root={tmp_path / 'runs'}",
+            "training_outputs.dir=train_from_cache",
+            "training_outputs.dir_template=null",
+        ],
+    )
+    assert r_train.exit_code == 0, r_train.output
+    train_manifest = Manifest.load(run_dir)
+    best_ckpt = (run_dir / train_manifest.data["artifacts"]["best_checkpoint"]).resolve()
+    trained_prep_hash = train_manifest.data["hashes"]["preprocessing_hash"]["value"]
+
+    # 3. Standalone eval with overridden slicing.overlap_ratio and NO data.prepared.uri
+    standalone_root = tmp_path / "standalone_eval"
+    r_eval = runner.invoke(
+        app,
+        [
+            "eval",
+            "--checkpoint",
+            str(best_ckpt),
+            f"data.source.uri={annotations}",
+            f"data.source.split_file={split_file}",
+            f"prepared_cache_root={cache_root}",
+            "slicing.nominal_slice_size=128",
+            "slicing.overlap_ratio=0.4",
+            "slicing.size_gate_px=4",
+            "slicing.min_area_ratio=0.2",
+            f"output_root={standalone_root}",
+            "eval_outputs.dir=resliced_no_uri",
+            "eval_outputs.dir_template=null",
+        ],
+    )
+    assert r_eval.exit_code == 0, r_eval.output
+    eval_dir = standalone_root / "resliced_no_uri"
+    assert (eval_dir / "results" / "validation_results.parquet").is_file()
+
+    eval_resolved = yaml.safe_load((eval_dir / "config" / "resolved.yaml").read_text())
+    assert eval_resolved["slicing"]["overlap_ratio"] == 0.4
+    assert Path(eval_resolved["data"]["prepared"]["uri"]).parent == cache_root.resolve()
+
+    prep_artifact = json.loads(
+        (eval_dir / "config" / "hashes" / "preprocessing_hash.json").read_text()
+    )
+    eff_artifact = json.loads(
+        (eval_dir / "config" / "hashes" / "effective_preprocessing_hash.json").read_text()
+    )
+    assert prep_artifact["value"] == trained_prep_hash
+    assert prep_artifact["provenance"] == "checkpoint_contract"
+    assert eff_artifact["value"] != trained_prep_hash
+
+    eval_rows = read_manifest(
+        eval_dir / "results" / "validation_results.parquet", VALIDATION_RESULTS_SCHEMA
+    ).to_pylist()
+    assert {r["preprocessing_hash"] for r in eval_rows} == {trained_prep_hash}
+    assert {r["effective_preprocessing_hash"] for r in eval_rows} == {eff_artifact["value"]}
+
+
+def test_augmenting_eval_overridden_prepared_uri_refreshes_resolved_identities(
+    tmp_path, monkeypatch
+):
+    from sati.config_loader import compose_and_resolve
+    from sati.io import apply_split_override, ingest_coco
+    from sati.materialize import materialize_dataset
+
+    run_dir, prepared_dir_1, _, _ = _create_prepared_and_trained_run(tmp_path, monkeypatch)
+    resolved_1_before = (run_dir / "config" / "resolved.yaml").read_bytes()
+
+    # Build a second prepared dataset with distinct logical & prepared hashes
+    alt_src = tmp_path / "alt_src"
+    alt_src.mkdir()
+    alt_annotations = _write_tiny_coco(alt_src)
+    prep_cfg = compose_and_resolve(
+        [
+            f"data.source.uri={alt_annotations}",
+            "model.num_classes=2",
+            "slicing.nominal_slice_size=128",
+            "slicing.size_gate_px=4",
+            "slicing.min_area_ratio=0.2",
+        ],
+        command="infer",
+        base_dir=tmp_path,
+    )
+    ds = ingest_coco(alt_annotations)
+    frames = apply_split_override(ds.frames, {"1": "training", "2": "validation"})
+    ds = type(ds)(frames=frames, annotations=ds.annotations, class_map=ds.class_map)
+    prepared_dir_2 = materialize_dataset(ds, prep_cfg, tmp_path / "prepared_alt")
+    meta_path = prepared_dir_2 / "manifests" / "_metadata.json"
+    meta_raw = json.loads(meta_path.read_text())
+    d_hash_2 = "sha256:" + "e" * 64
+    p_hash_2 = prepared_dataset_hash(d_hash_2, prep_cfg.slicing)
+    p_id_2 = prepared_dataset_id(p_hash_2)
+    meta_raw["hashes"]["dataset_hash"] = {"value": d_hash_2, "source": {"version": "3", "stub": "alt"}}
+    meta_raw["hashes"]["prepared_dataset_hash"] = {
+        "value": p_hash_2,
+        "source": prepared_dataset_hash_full_source(d_hash_2, prep_cfg.slicing),
+    }
+    meta_raw["hashes"]["class_mapping_hash"] = {
+        "value": class_mapping_hash({0: "ring", 1: "spiral"}),
+        "source": class_mapping_hash_full_source({0: "ring", 1: "spiral"}),
+    }
+    meta_path.write_text(json.dumps(meta_raw, indent=2))
+
+    # Pass a relative data.prepared.uri against CWD
+    monkeypatch.chdir(tmp_path)
+    res = runner.invoke(
+        app,
+        [
+            "eval",
+            str(run_dir),
+            "--name",
+            "alt_val",
+            f"data.prepared.uri={prepared_dir_2.name}",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert (run_dir / "config" / "resolved.yaml").read_bytes() == resolved_1_before
+
+    aug_resolved = yaml.safe_load((run_dir / "config" / "2" / "resolved.yaml").read_text())
+    assert Path(aug_resolved["data"]["prepared"]["uri"]) == prepared_dir_2.resolve()
+    assert aug_resolved["data"]["prepared"]["dataset_hash"] == d_hash_2
+    assert aug_resolved["data"]["prepared"]["prepared_dataset_hash"] == p_hash_2
+    assert aug_resolved["data"]["prepared"]["prepared_dataset_id"] == p_id_2
+
+    aug_ds_hash = json.loads((run_dir / "config" / "2" / "hashes" / "dataset_hash.json").read_text())
+    aug_prep_hash = json.loads(
+        (run_dir / "config" / "2" / "hashes" / "prepared_dataset_hash.json").read_text()
+    )
+    assert aug_prep_hash["value"] == p_hash_2
+    assert aug_ds_hash["source"] == {"version": "3", "stub": "alt"}
+
+    rows = read_manifest(
+        run_dir / "eval" / "alt_val" / "results" / "validation_results.parquet",
+        VALIDATION_RESULTS_SCHEMA,
+    ).to_pylist()
+    assert {r["dataset_hash"] for r in rows} == {d_hash_2}
+    assert {r["prepared_dataset_hash"] for r in rows} == {p_hash_2}
+
+
+def test_convert_invalid_to_refuses_without_clobber_and_coco_yolo_record_hashes(tmp_path):
+    annotations = _write_tiny_coco(tmp_path)
+
+    # (a) --to bogus --clobber refuses before touching an existing directory
+    existing = tmp_path / "existing_sati_out"
+    existing.mkdir()
+    (existing / "manifest.json").write_text("{}")
+    keep = existing / "keep.txt"
+    keep.write_text("still here")
+    bad = runner.invoke(
+        app,
+        [
+            "convert",
+            f"data.source.uri={annotations}",
+            "model.num_classes=2",
+            "--output",
+            str(existing),
+            "--to",
+            "bogus",
+            "--clobber",
+        ],
+    )
+    assert bad.exit_code == 1
+    assert "bogus" in bad.output
+    assert keep.is_file() and keep.read_text() == "still here"
+
+    # (b) manifests -> coco and manifests -> yolo record dataset_hash and class_mapping_hash
+    manifests_out = tmp_path / "conv_manifests"
+    r_man = runner.invoke(
+        app,
+        [
+            "convert",
+            f"data.source.uri={annotations}",
+            "model.num_classes=2",
+            "--output",
+            str(manifests_out),
+            "--to",
+            "manifests",
+        ],
+    )
+    assert r_man.exit_code == 0, r_man.output
+    man_hashes = Manifest.load(manifests_out).data["hashes"]
+    expected_ds_hash = man_hashes["dataset_hash"]["value"]
+    expected_cm_hash = man_hashes["class_mapping_hash"]["value"]
+
+    for target_fmt in ("coco", "yolo"):
+        out_dir = tmp_path / f"conv_{target_fmt}"
+        r_conv = runner.invoke(
+            app,
+            [
+                "convert",
+                f"data.source.uri={manifests_out}",
+                "model.num_classes=2",
+                "--output",
+                str(out_dir),
+                "--to",
+                target_fmt,
+            ],
+        )
+        assert r_conv.exit_code == 0, r_conv.output
+        manifest = Manifest.load(out_dir)
+        assert manifest.state == "completed"
+        assert manifest.data["hashes"]["dataset_hash"]["value"] == expected_ds_hash
+        assert manifest.data["hashes"]["class_mapping_hash"]["value"] == expected_cm_hash
+
+
+def test_eval_registers_artifacts_directory_when_enabled(tmp_path, monkeypatch):
+    run_dir, prepared_dir, _, _ = _create_prepared_and_trained_run(tmp_path, monkeypatch)
+    best_ckpt = (run_dir / Manifest.load(run_dir).data["artifacts"]["best_checkpoint"]).resolve()
+    rendered_dirs: list[Path] = []
+
+    def _stub_render_frame(inference, pixels, *, cfg, class_names, artifacts_dir, pyramid=None):
+        rendered_dirs.append(artifacts_dir)
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+        return []
+
+    monkeypatch.setattr("sati.evaluation.render_frame", _stub_render_frame)
+
+    # Augmenting eval with artifacts enabled
+    r_aug = runner.invoke(
+        app,
+        [
+            "eval",
+            str(run_dir),
+            "--name",
+            "with_art",
+            "rendering.enabled=true",
+            "eval_outputs.artifacts.enabled=true",
+        ],
+    )
+    assert r_aug.exit_code == 0, r_aug.output
+    aug_artifacts = Manifest.load(run_dir).data["artifacts"]
+    assert aug_artifacts["eval/with_art/artifacts"] == "eval/with_art/artifacts"
+
+    # Standalone eval with artifacts enabled
+    standalone_root = tmp_path / "standalone_art"
+    r_sa = runner.invoke(
+        app,
+        [
+            "eval",
+            "--checkpoint",
+            str(best_ckpt),
+            f"data.prepared.uri={prepared_dir}",
+            "slicing.nominal_slice_size=128",
+            "slicing.size_gate_px=4",
+            "slicing.min_area_ratio=0.2",
+            "rendering.enabled=true",
+            "eval_outputs.artifacts.enabled=true",
+            f"output_root={standalone_root}",
+            "eval_outputs.dir=sa_art",
+            "eval_outputs.dir_template=null",
+        ],
+    )
+    assert r_sa.exit_code == 0, r_sa.output
+    sa_artifacts = Manifest.load(standalone_root / "sa_art").data["artifacts"]
+    assert sa_artifacts["artifacts"] == "artifacts"
+    assert len(rendered_dirs) == 2

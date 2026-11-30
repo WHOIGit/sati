@@ -11,6 +11,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
+from sati import __version__
 from sati.config_schemas import CommandName, RootConfig
 from sati.errors import (
     CheckpointContractError,
@@ -59,7 +60,7 @@ def build_inference_contract(
 ) -> InferenceContract:
     return InferenceContract(
         schema_version=2,
-        sati_version="0.1.0",
+        sati_version=__version__,
         source_run_id=cfg.runtime.run_id,
         config_hash=config_hash(cfg, command),
         model={
@@ -176,10 +177,13 @@ def apply_inference_contract(
         num_classes=int(contract.model["num_classes"]),
         imgsz=int(contract.model["imgsz"]),
     )
-    if model_config_hash(contract_model) != contract.hashes["model_config_hash"]:
+    if model_config_hash(contract_model) != contract.hashes.get("model_config_hash"):
         raise CheckpointContractError("checkpoint model_config_hash failed verification")
-    if preprocessing_hash(contract_slicing) != contract.hashes["preprocessing_hash"]:
+    if preprocessing_hash(contract_slicing) != contract.hashes.get("preprocessing_hash"):
         raise CheckpointContractError("checkpoint preprocessing_hash failed verification")
+    contract_class_mapping = {int(k): v for k, v in contract.class_mapping.items()}
+    if class_mapping_hash(contract_class_mapping) != contract.hashes.get("class_mapping_hash"):
+        raise CheckpointContractError("checkpoint class_mapping_hash failed verification")
 
     # ``cfg.task`` is never restored from the contract, so this stays a genuine
     # compatibility check on the run's own task rather than a self-comparison.

@@ -48,6 +48,7 @@ from honbu.materialize import (
     plan_materialization,
     render_plan,
 )
+from pydantic import ValidationError
 from rich.console import Console
 from rich.table import Table
 
@@ -58,8 +59,9 @@ from sati.config_loader import (
     pre_resolve_prepared_identity,
     prepared_product_reusable,
 )
-from sati.config_schemas import CommandName, RootConfig
-from sati.hashing import PREPROCESSING_HASH_VERSION
+from sati.config_loader.conductor import _format_validation_error, _validate_probe
+from sati.config_schemas import CommandName, SlicingConfig
+from sati.hashing import PREPROCESSING_HASH_VERSION, prepared_dataset_id
 from sati.project import (
     CONVERT,
     EVAL,
@@ -173,7 +175,7 @@ def _validate_convert_output_path(
             f"the current working directory ({cwd})"
         )
 
-    probe = RootConfig.model_validate(dict(composed))
+    probe = _validate_probe(composed)
     source_uri = probe.data.source.uri
     if source_uri is not None:
         source_path = (
@@ -358,6 +360,14 @@ def _resolve_augment_checkpoint(run_dir: Path, explicit_checkpoint: Path | None)
     return candidate.resolve()
 
 
+def _resolve_config(*args: Any, **kwargs: Any) -> Any:
+    """Delegate to ``honbu.flow.resolve``, translating schema ``ValidationError`` to refusal."""
+    try:
+        return honbu_resolve(*args, **kwargs)
+    except ValidationError as exc:
+        raise RefusalError(_format_validation_error(exc)) from None
+
+
 def _apply_contract_to_mapping(
     mapping: Mapping[str, Any],
     checkpoint: Path,
@@ -365,7 +375,7 @@ def _apply_contract_to_mapping(
     pin_geometry: bool = False,
 ) -> tuple[dict[str, Any], InferenceContract]:
     """Validate and apply a checkpoint inference contract onto a resolve mapping."""
-    probe = RootConfig.model_validate(dict(mapping))
+    probe = _validate_probe(mapping)
     contract = apply_inference_contract(probe, checkpoint, pin_geometry=pin_geometry)
     updated = deepcopy(dict(mapping))
     model_section = updated.setdefault("model", {})
@@ -506,7 +516,7 @@ def prepare(
             command=PREPARE,
             replay=loaded.replay,
         )
-        res = honbu_resolve(
+        res = _resolve_config(
             resolve_mapping,
             command=PREPARE,
             project=SATI_PROJECT,
@@ -570,9 +580,13 @@ def convert(
     to: Annotated[str, typer.Option("--to", help="manifests | coco | yolo")] = "manifests",
 ) -> None:
     """Convert COCO/YOLO/manifests without slicing."""
-    from sati.convert import execute_convert
+    from sati.convert import _find_manifests_dir, execute_convert
 
     with exit_on_refusal(prog="sati"):
+        if to not in ("manifests", "coco", "yolo"):
+            raise RefusalError(
+                f"unknown convert target '{to}' (expected manifests, coco, or yolo)"
+            )
         if resolved is not None and output is not None:
             raise RefusalError("--output cannot be combined with --resolved")
         if resolved is None and output is None:
@@ -608,7 +622,7 @@ def convert(
             if outside_root:
                 resolve_mapping["output_root"] = str(resolved_out.parent)
 
-        res = honbu_resolve(
+        res = _resolve_config(
             resolve_mapping,
             command=CONVERT,
             project=SATI_PROJECT,
@@ -635,10 +649,15 @@ def convert(
             emit_warnings(run.warnings)
             converted = execute_convert(run.config, to=to)
             run.record_artifact(f"convert_{to}", converted)
-            if to == "manifests" and (converted / "_metadata.json").is_file():
+            manifests_dir = (
+                converted
+                if to == "manifests"
+                else _find_manifests_dir(run.config.data.source.uri)
+            )
+            if (manifests_dir / "_metadata.json").is_file():
                 from sati.manifests import read_metadata_sidecar
 
-                meta = read_metadata_sidecar(converted)
+                meta = read_metadata_sidecar(manifests_dir)
                 if "dataset_hash" in meta.hashes:
                     run.complete_hash(
                         "dataset_hash",
@@ -721,7 +740,7 @@ def train(
             command=TRAIN,
             replay=loaded.replay,
         )
-        res = honbu_resolve(
+        res = _resolve_config(
             resolve_mapping,
             command=TRAIN,
             project=SATI_PROJECT,
@@ -781,6 +800,7 @@ def eval_cmd(
     """Run full-frame validation evaluation (augmenting [RUN_DIR] or standalone --checkpoint)."""
     from sati.evaluation import execute_eval
     from sati.manifests import read_metadata_sidecar
+    from sati.render import artifacts_enabled
 
     with exit_on_refusal(prog="sati"):
         extra = tuple(config_dir or ())
@@ -806,10 +826,49 @@ def eval_cmd(
                 command=EVAL_AUGMENT,
             )
             resolve_mapping, contract = _apply_contract_to_mapping(loaded.composed, ckpt_path)
+            override_keys = _override_keys(overrides)
+            if any(
+                key in {"data", "data.prepared", "data.prepared.uri"}
+                for key in override_keys
+            ):
+                prepared_section = resolve_mapping.setdefault("data", {}).setdefault(
+                    "prepared", {}
+                )
+                raw_uri = prepared_section.get("uri")
+                if raw_uri is not None:
+                    prep_path = Path(str(raw_uri))
+                    if not prep_path.is_absolute():
+                        prep_path = (Path.cwd() / prep_path).resolve()
+                    manifests_dir = prep_path / "manifests"
+                    if (manifests_dir / "_metadata.json").is_file():
+                        meta = read_metadata_sidecar(manifests_dir)
+                        logical_entry = meta.hashes.get("dataset_hash")
+                        prepared_entry = meta.hashes.get("prepared_dataset_hash")
+                        logical_hash = (
+                            logical_entry.value if logical_entry is not None else None
+                        )
+                        prepared_hash = (
+                            prepared_entry.value if prepared_entry is not None else None
+                        )
+                        prepared_section["dataset_hash"] = logical_hash
+                        prepared_section["prepared_dataset_hash"] = prepared_hash
+                        prepared_section["prepared_dataset_id"] = (
+                            prepared_dataset_id(prepared_hash)
+                            if prepared_hash is not None
+                            else None
+                        )
+                    else:
+                        prepared_section["dataset_hash"] = None
+                        prepared_section["prepared_dataset_hash"] = None
+                        prepared_section["prepared_dataset_id"] = None
+                else:
+                    prepared_section["dataset_hash"] = None
+                    prepared_section["prepared_dataset_hash"] = None
+                    prepared_section["prepared_dataset_id"] = None
             eval_section = resolve_mapping.setdefault("eval_outputs", {})
             eval_section["dir"] = f"eval/{leaf_slug}"
             eval_section["dir_template"] = None
-            res = honbu_resolve(
+            res = _resolve_config(
                 resolve_mapping,
                 command=EVAL_AUGMENT,
                 project=SATI_PROJECT,
@@ -851,6 +910,14 @@ def eval_cmd(
                     f"eval/{leaf_slug}/metrics",
                     run.config.eval_outputs.metrics.dir / "metrics.json",
                 )
+                if (
+                    artifacts_enabled(run.config, "eval")
+                    and run.config.eval_outputs.artifacts.dir is not None
+                ):
+                    run.record_artifact(
+                        f"eval/{leaf_slug}/artifacts",
+                        run.config.eval_outputs.artifacts.dir,
+                    )
         else:
             assert checkpoint is not None
             ckpt_path = checkpoint.resolve()
@@ -864,13 +931,17 @@ def eval_cmd(
                 project=SATI_PROJECT,
                 command=EVAL,
             )
+            if not loaded.replay:
+                check_authored_invariants(loaded.composed, EVAL)
+            resolve_mapping, contract = _apply_contract_to_mapping(loaded.composed, ckpt_path)
+            trained_slicing = SlicingConfig.model_validate(contract.slicing)
             resolve_mapping, identity, injected = pre_resolve_prepared_identity(
-                loaded.composed,
+                resolve_mapping,
                 command=EVAL,
                 replay=loaded.replay,
+                slicing_override=trained_slicing,
             )
-            resolve_mapping, contract = _apply_contract_to_mapping(resolve_mapping, ckpt_path)
-            res = honbu_resolve(
+            res = _resolve_config(
                 resolve_mapping,
                 command=EVAL,
                 project=SATI_PROJECT,
@@ -915,6 +986,11 @@ def eval_cmd(
                 run.record_artifact(
                     "metrics", run.config.eval_outputs.metrics.dir / "metrics.json"
                 )
+                if (
+                    artifacts_enabled(run.config, "eval")
+                    and run.config.eval_outputs.artifacts.dir is not None
+                ):
+                    run.record_artifact("artifacts", run.config.eval_outputs.artifacts.dir)
 
         console.print(f"results: {results}")
         table = Table(title="eval")
@@ -974,7 +1050,7 @@ def infer(
             infer_section = resolve_mapping.setdefault("infer_outputs", {})
             infer_section["dir"] = f"infer/{leaf_slug}"
             infer_section["dir_template"] = None
-            res = honbu_resolve(
+            res = _resolve_config(
                 resolve_mapping,
                 command=INFER_AUGMENT,
                 project=SATI_PROJECT,
@@ -1035,7 +1111,7 @@ def infer(
             )
             check_authored_invariants(loaded.composed, INFER)
             resolve_mapping, contract = _apply_contract_to_mapping(loaded.composed, ckpt_path)
-            res = honbu_resolve(
+            res = _resolve_config(
                 resolve_mapping,
                 command=INFER,
                 project=SATI_PROJECT,
@@ -1132,7 +1208,7 @@ def export(
             export_section = resolve_mapping.setdefault("export_outputs", {})
             export_section["dir"] = f"exports/{leaf_slug}"
             export_section["dir_template"] = None
-            res = honbu_resolve(
+            res = _resolve_config(
                 resolve_mapping,
                 command=EXPORT_AUGMENT,
                 project=SATI_PROJECT,
@@ -1192,7 +1268,7 @@ def export(
             resolve_mapping, contract = _apply_contract_to_mapping(
                 loaded.composed, ckpt_path, pin_geometry=True
             )
-            res = honbu_resolve(
+            res = _resolve_config(
                 resolve_mapping,
                 command=EXPORT,
                 project=SATI_PROJECT,
@@ -1243,3 +1319,7 @@ _register_inspect()
 def main() -> None:
     with exit_on_refusal(prog="sati"):
         app()
+
+
+if __name__ == "__main__":
+    main()

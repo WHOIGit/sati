@@ -18,6 +18,7 @@ from sati.config_loader import compose_and_resolve, resolve_configuration
 from sati.errors import SatiError
 from sati.inspect import (
     summarize_checkpoint,
+    summarize_config,
     summarize_config_compare,
     summarize_dataset,
     summarize_results,
@@ -92,6 +93,56 @@ def test_inspect_config_json_error_exits_with_code_1(tmp_path, monkeypatch):
     payload = json.loads(res.output)
     assert "error" in payload and payload["error"]
     assert "type" in payload
+
+
+def test_inspect_config_prepare_rejects_unknown_template_token(tmp_path, monkeypatch):
+    """Only null data.prepared.* tokens fall back to targetless; bogus tokens fail cleanly."""
+    monkeypatch.chdir(tmp_path)
+    for bad_template in ('"{nonexistent.field}"', '"{data.prepared.nonexistent}"'):
+        bad = runner.invoke(
+            app,
+            [
+                "inspect",
+                "config",
+                "--command",
+                "prepare",
+                "--format",
+                "json",
+                f"prepare_outputs.dir_template={bad_template}",
+            ],
+        )
+        assert bad.exit_code == 1, bad.output
+        payload = json.loads(bad.output)
+        assert payload["type"] == "TemplateError"
+        assert "unknown value" in payload["error"]
+
+    # Default prepare still succeeds read-only
+    ok = runner.invoke(app, ["inspect", "config", "--command", "prepare", "--format", "json"])
+    assert ok.exit_code == 0, ok.output
+    assert json.loads(ok.output)["active_output"] is None
+
+
+def test_summarize_config_root_config_matches_resolution_hashes(tmp_path):
+    """summarize_config(RootConfig) exposes the same pure hashes and deferred list as Resolution."""
+    for cmd in ("train", "eval", "infer"):
+        _, res, _ = resolve_configuration(
+            [
+                "data.source.uri=unused.json",
+                f"data.prepared.uri={tmp_path}/prepared",
+                "model.num_classes=2",
+                f"output_root={tmp_path}",
+            ],
+            command=cmd,
+            base_dir=tmp_path,
+        )
+        from_res = summarize_config(res)
+        from_cfg = summarize_config(res.config, command=cmd)
+        assert from_cfg["hashes"] == from_res["hashes"]
+        assert from_cfg["deferred"] == from_res["deferred"]
+        if cmd in ("eval", "infer"):
+            assert "effective_preprocessing_hash" in from_cfg["hashes"]
+            assert "recombination_hash.level_merge" in from_cfg["hashes"]
+            assert "recombination_hash.final_merge" in from_cfg["hashes"]
 
 
 def test_config_bundle_can_be_inspected_without_mutation(tmp_path):

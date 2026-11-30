@@ -10,6 +10,8 @@ defaults:
   - /slicing: default
   - /recombination: default
   - /prediction: default
+  - /evaluation: default
+  - /rendering: default
   - /training: default
   - _self_
 
