@@ -320,7 +320,7 @@ includes.
 | `config_hash` | active-command behavior; no outputs, generated IDs, completed command inputs, or inactive fields |
 | `model_config_hash` | buildable architecture/input/output shape; no initialization weights |
 | `checkpoint_hash` | canonical `.pt` bytes after embedding the inference contract |
-| `model_hash` | exported portable-model bytes |
+| `model_hash` | versioned exported model content (file or directory tree) |
 | `recombination_hash` | strategy name + per-strategy version + match/merge params (metric, thresholds, `max_merge_growth`, `class_agnostic`, confidence), scoped per record_type: within-level config on `level_merge`; within-level **+** cross-level on `final_merge`. Both scopes' sources are stored in the `_metadata.json` sidecar so a row's value is independently verifiable. |
 
 **`rendering` is also outside this family, for the opposite reason.** It contributes to no
@@ -734,7 +734,10 @@ restyling an overlay must not invalidate a result — but it is a second place t
 
 `sati export --checkpoint ...` wraps Ultralytics export and writes the model plus a complete
 **`inference_config.yaml`** under `export_outputs.models.dir`. It retains the source
-`checkpoint_hash` and adds `model_hash` over exported bytes.
+`checkpoint_hash` and adds `model_hash` over a versioned canonical content source.
+For a single file the source contains its byte hash; for a directory artifact it
+contains sorted POSIX relative file paths paired with byte hashes recursively.
+Artifact root names, timestamps, permissions, and empty directories are excluded.
 
 v1's all-square-slices rule has a quiet payoff here: exported engines get one fixed input
 shape (`nominal × nominal`), so ONNX/TensorRT static shapes just work. (v2's rectangular

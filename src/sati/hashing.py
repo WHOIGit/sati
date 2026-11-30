@@ -51,7 +51,7 @@ PREPROCESSING_HASH_VERSION = "4"
 # unconditionally rather than omitted when False.
 RECOMBINATION_HASH_VERSION = "5"
 CHECKPOINT_HASH_VERSION = "1"
-MODEL_HASH_VERSION = "1"
+MODEL_HASH_VERSION = "2"
 STRETCH_POLICY = "stretch-to-nominal-sharp-source/v2"
 
 
@@ -77,7 +77,30 @@ def checkpoint_hash(path: Path | str) -> str:
 
 
 def model_hash(path: Path | str) -> str:
-    return file_hash(path)
+    return hash_source(model_hash_full_source(path))
+
+
+def model_hash_full_source(path: Path | str) -> dict[str, Any]:
+    """Portable identity over a file or a sorted tree of relative file paths.
+
+    Root names, timestamps, permissions, and empty directories are excluded.
+    File contents are streamed by ``file_hash`` before canonical aggregation.
+    """
+    root = Path(path)
+    if not root.is_dir():
+        return {"version": MODEL_HASH_VERSION, "kind": "file", "byte_hash": file_hash(root)}
+    files = sorted(
+        (p for p in root.rglob("*") if p.is_file()),
+        key=lambda p: p.relative_to(root).as_posix(),
+    )
+    return {
+        "version": MODEL_HASH_VERSION,
+        "kind": "directory",
+        "files": [
+            {"path": p.relative_to(root).as_posix(), "byte_hash": file_hash(p)}
+            for p in files
+        ],
+    }
 
 
 def fresh_run_id() -> str:
@@ -410,12 +433,14 @@ def _locate_checkpoint(ctx: Mapping[str, Any]) -> Path | None:
     return candidate if candidate.is_file() else None
 
 
-def _locate_model(ctx: Mapping[str, Any]) -> Path | None:
+def _build_model_hash(ctx: Mapping[str, Any]) -> dict[str, Any] | None:
     path = ctx.get("model")
     if path is None:
         return None
     candidate = Path(path)
-    return candidate if candidate.is_file() else None
+    if not candidate.exists():
+        return None
+    return model_hash_full_source(candidate)
 
 
 HASH_REGISTRY = HashRegistry(
@@ -482,10 +507,11 @@ HASH_REGISTRY = HashRegistry(
             locate=_locate_checkpoint,
             provenance="file_bytes",
         ),
-        ByteHash(
+        SourceHash(
             name="model_hash",
-            locate=_locate_model,
-            provenance="file_bytes",
+            build=_build_model_hash,
+            provenance="artifact_content",
+            reads_inputs=True,
         ),
     ],
     root_type=RootConfig,
@@ -525,6 +551,7 @@ __all__ = [
     "model_config_hash",
     "model_config_hash_full_source",
     "model_hash",
+    "model_hash_full_source",
     "prepared_dataset_hash",
     "prepared_dataset_hash_full_source",
     "prepared_dataset_id",

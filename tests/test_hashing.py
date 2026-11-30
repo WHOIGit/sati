@@ -241,7 +241,7 @@ def test_identity_sources_match_golden_fixture(tmp_path):
     } == fixture["hashes"]
 
 
-def test_checkpoint_and_exported_model_byte_hash_golden_values(tmp_path):
+def test_checkpoint_and_exported_model_hash_golden_values(tmp_path):
     checkpoint = tmp_path / "checkpoint.pt"
     exported = tmp_path / "model.onnx"
     checkpoint.write_bytes(b"checkpoint-bytes")
@@ -251,9 +251,37 @@ def test_checkpoint_and_exported_model_byte_hash_golden_values(tmp_path):
         "36d9836f5a251bdcafe408960449e8d"
     )
     assert model_hash(exported) == (
-        "sha256:32e7460aaf83418c89763b51b717d3c"
-        "96c174fa2741f5fcc7230df246581cb08"
+        "sha256:558b5626372c000fdee0a20ea5df3f057"
+        "26222a9aca93c7578b91ebdcad1d6a3"
     )
+
+
+def test_directory_model_hash_tracks_paths_and_contents(tmp_path):
+    first = tmp_path / "first"
+    second = tmp_path / "relocated"
+    for root, names in ((first, ("z.bin", "nested/a.xml")), (second, ("nested/a.xml", "z.bin"))):
+        for name in names:
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode())
+    digest = model_hash(first)
+    assert model_hash(second) == digest  # creation order and root name do not matter
+    (second / "empty").mkdir()
+    assert model_hash(second) == digest
+    weights = second / "z.bin"
+    weights.write_bytes(b"changed")
+    assert model_hash(second) != digest
+    weights.write_bytes(b"z.bin")
+    weights.rename(second / "renamed.bin")
+    assert model_hash(second) != digest
+    (second / "renamed.bin").rename(weights)
+    extra = second / "extra.bin"
+    extra.write_bytes(b"extra")
+    assert model_hash(second) != digest
+    extra.unlink()
+    assert model_hash(second) == digest
+    weights.unlink()
+    assert model_hash(second) != digest
 
 
 def test_human_ids_and_honbu_template_tokens_are_pinned(tmp_path):

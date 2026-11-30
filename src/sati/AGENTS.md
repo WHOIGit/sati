@@ -34,6 +34,7 @@ Owns all `sati.*` modules, including the Honbu project spine (`sati.project`), s
 - Overlay annotations carry `det_id` (reading-order rank, `render.reading_order_ids`) and `category_initial` for numbered label templates.
 - Coordinates: half-open `xyxy`, top-left origin, everywhere.
 - Image decoding ignores EXIF orientation; pixels, header dimensions, and annotations use the stored image orientation.
+- Export `model_hash` uses version 2 canonical sources: single-file byte digest, or sorted POSIX relative file paths with byte digests for directory artifacts. Root names, timestamps, permissions, and empty directories are excluded; the sidecar and Honbu registry use the same recipe.
 
 ## Work Guidance
 

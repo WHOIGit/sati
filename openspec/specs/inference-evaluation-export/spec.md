@@ -180,6 +180,18 @@ fields.
 The sidecar SHALL contain the complete portable contract plus format, artifact
 filename, source checkpoint hash, and exported model hash.
 
+Exported models SHALL support single files and directories. The model hash SHALL
+hash a versioned canonical source containing either the file's byte hash or a
+recursively collected list of POSIX relative file paths and byte hashes sorted
+by path. Root names, timestamps, permissions, and empty directories SHALL be
+excluded. The sidecar and run manifest SHALL record the same model hash.
+
+#### Scenario: Directory model export
+- **WHEN** a backend exports a directory containing multiple model files
+- **THEN** export completes with a portable sidecar and a model hash that changes
+  when a file is added, removed, renamed, or its contents change
+- **AND** relocating the artifact does not change its hash
+
 #### Scenario: Detached source checkpoint
 - **WHEN** a canonical checkpoint is outside its old run
 - **THEN** explicit export output resolution is sufficient

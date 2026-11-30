@@ -14,6 +14,7 @@ from sati.checkpoints import build_inference_contract
 from sati.config_loader import compose_and_resolve
 from sati.convert import execute_convert
 from sati.export import execute_export
+from sati.hashing import HASH_REGISTRY, hash_source, model_hash
 from sati.io import IngestError
 from sati.manifests import ANNOTATIONS_SCHEMA, FULLFRAMES_SCHEMA, read_manifest
 
@@ -65,6 +66,38 @@ def test_execute_export_and_portable_sidecar(tmp_path):
     assert spec["export"]["format"] == "onnx"
     assert spec["export"]["checkpoint_hash"].startswith("sha256:")
     assert spec["export"]["model_hash"].startswith("sha256:")
+
+
+def test_directory_export_and_registered_hash(tmp_path):
+    checkpoint = tmp_path / "best.pt"
+    checkpoint.write_bytes(b"checkpoint")
+    cfg = _cfg(tmp_path)
+    contract = build_inference_contract(cfg, class_mapping={0: "ring", 1: "spiral"})
+
+    class DirectoryBackend:
+        def export(self, checkpoint, *, fmt, imgsz):
+            root = Path(checkpoint).parent / "best_openvino_model"
+            (root / "nested").mkdir(parents=True)
+            (root / "model.xml").write_bytes(b"model structure")
+            (root / "nested" / "model.bin").write_bytes(b"model weights")
+            return root
+
+    artifact, sidecar = execute_export(
+        cfg, checkpoint=checkpoint, fmt="openvino", backend=DirectoryBackend(), contract=contract
+    )
+    assert artifact.is_dir()
+    assert (artifact / "nested" / "model.bin").read_bytes() == b"model weights"
+    spec = yaml.safe_load(sidecar.read_text())
+    assert spec["export"]["artifact"] == artifact.name
+    result = HASH_REGISTRY.compute(
+        {"config": cfg, "command": "export", "model": artifact},
+        only=("model_hash",),
+        input_reading=True,
+    )
+    entry = result.entries["model_hash"]
+    assert entry.value == spec["export"]["model_hash"] == model_hash(artifact)
+    assert hash_source(entry.source) == entry.value
+    assert entry.version == "2"
 
 
 def _tiny_coco(tmp_path):
