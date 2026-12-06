@@ -24,7 +24,12 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from sati.config_schemas import CrossLevelConfig, IntraLevelConfig, RecombinationConfig
+from sati.config_schemas.recombination import (
+    INTERNAL_SEAM_MIN_PX,
+    CrossLevelConfig,
+    IntraLevelConfig,
+    RecombinationConfig,
+)
 from sati.tiling import Box, FramePlan, SliceSpec, box_area, box_iou
 
 ALGORITHM_NAME = "covis_fusion"
@@ -35,6 +40,19 @@ LEFT, TOP, RIGHT, BOTTOM = 0, 1, 2, 3
 SIDES = (LEFT, TOP, RIGHT, BOTTOM)
 _AXIS_OF_SIDE = (0, 1, 0, 1)  # 0 = x, 1 = y
 _MIN_WEIGHT = 1e-4
+
+# Internal guard constants (always active; empirically flat across 1/3-step,
+# 1/2-step, and 0%-25% overlap — see REPORTS/covis-fusion-parameter-search.md).
+_MIN_COVIS_DIM_PX = 3.0
+_SEAM_REL_BOX_FRACTION = 0.15
+_SEAM_MIN_PX = INTERNAL_SEAM_MIN_PX
+_SEAM_MAX_PX = 32.0
+_SLIVER_IOS_THRESHOLD = 0.80
+_SLIVER_PERP_AXIS_1D_IOU = 0.60
+_SLIVER_CORNER_MIN_1D_IOU = 0.45
+_DIAGONAL_IOS_THRESHOLD = 0.85
+_DIAGONAL_CUT_AXIS_1D_IOU = 0.70
+_VERIFY_COVIS_RATIO = 0.80
 
 
 @dataclass(frozen=True)
@@ -178,12 +196,11 @@ class _Obs:
         return 1.0 / math.sqrt(self.scale[0] * self.scale[1])
 
 
-def _seam_tolerance(box: Box, scale: tuple[float, float], stage) -> tuple[float, float]:
-    seam = stage.seam_tolerance
+def _seam_tolerance(box: Box, scale: tuple[float, float]) -> tuple[float, float]:
     out = []
     for axis in (0, 1):
         native_dim = (box[axis + 2] - box[axis]) / scale[axis]
-        native_tol = min(seam.max_px, max(seam.min_px, seam.rel_box_fraction * native_dim))
+        native_tol = min(_SEAM_MAX_PX, max(_SEAM_MIN_PX, _SEAM_REL_BOX_FRACTION * native_dim))
         out.append(native_tol * scale[axis])
     return out[0], out[1]
 
@@ -202,7 +219,6 @@ def _make_obs(
     classes: frozenset[int],
     slice_ids: tuple[int, ...],
     member_ids: tuple[int, ...],
-    stage,
 ) -> _Obs:
     width, height = domain
     eps_x, eps_y = 1e-6 * max(1.0, width), 1e-6 * max(1.0, height)
@@ -212,7 +228,7 @@ def _make_obs(
         window[2] < width - eps_x,
         window[3] < height - eps_y,
     )
-    tol = _seam_tolerance(box, scale, stage)
+    tol = _seam_tolerance(box, scale)
     seam_cut = tuple(
         interior[side] and _gap_to_border(box, window, side) <= tol[_AXIS_OF_SIDE[side]]
         for side in SIDES
@@ -261,7 +277,7 @@ class _Extension:
     verified: tuple[tuple[_Obs, _Obs, int], ...]
 
 
-def _extension(a: _Obs, b: _Obs, veto_enabled: bool) -> _Extension:
+def _extension(a: _Obs, b: _Obs) -> _Extension:
     verified: list[tuple[_Obs, _Obs, int]] = []
     missing = False
     for local, other in ((a, b), (b, a)):
@@ -276,26 +292,24 @@ def _extension(a: _Obs, b: _Obs, veto_enabled: bool) -> _Extension:
                 verified.append((local, other, side))
             else:
                 missing = True
-    return _Extension(vetoed=veto_enabled and missing, verified=tuple(verified))
+    return _Extension(vetoed=missing, verified=tuple(verified))
 
 
-def _sliver_score(
-    av: Box, bv: Box, seam_axes: set[int], stage
-) -> float | None:
+def _sliver_score(av: Box, bv: Box, seam_axes: set[int]) -> float | None:
     """Sliver rescue inside a shared viewport, given the axes with verified seams."""
-    if not seam_axes or _ios(av, bv) < stage.sliver_ios_threshold:
+    if not seam_axes or _ios(av, bv) < _SLIVER_IOS_THRESHOLD:
         return None
     clipped_iou = box_iou(av, bv)
     iou_x, iou_y = _axis_iou(av, bv, 0), _axis_iou(av, bv, 1)
     if seam_axes == {0}:
-        return 0.5 * (clipped_iou + iou_y) if iou_y >= stage.perp_axis_1d_iou else None
+        return 0.5 * (clipped_iou + iou_y) if iou_y >= _SLIVER_PERP_AXIS_1D_IOU else None
     if seam_axes == {1}:
-        return 0.5 * (clipped_iou + iou_x) if iou_x >= stage.perp_axis_1d_iou else None
+        return 0.5 * (clipped_iou + iou_x) if iou_x >= _SLIVER_PERP_AXIS_1D_IOU else None
     corner = min(iou_x, iou_y)
-    return 0.5 * (clipped_iou + corner) if corner >= stage.corner_min_1d_iou else None
+    return 0.5 * (clipped_iou + corner) if corner >= _SLIVER_CORNER_MIN_1D_IOU else None
 
 
-def _diagonal_score(fine: _Obs, coarse: _Obs, stage: CrossLevelConfig) -> float | None:
+def _diagonal_score(fine: _Obs, coarse: _Obs) -> float | None:
     """Guarded diagonal absorption of a seam-cut fine member by a coarser whole one."""
     if not (fine.resolution > coarse.resolution and coarse.whole and not fine.whole):
         return None
@@ -315,31 +329,30 @@ def _diagonal_score(fine: _Obs, coarse: _Obs, stage: CrossLevelConfig) -> float 
     if clipped is None or not _positive_overlap(fine.box, clipped):
         return None
     ios = _ios(fine.box, clipped)
-    if ios < stage.diagonal_ios_threshold:
+    if ios < _DIAGONAL_IOS_THRESHOLD:
         return None
     cut_iou = min(_axis_iou(fine.box, clipped, axis) for axis in cut_axes)
-    if cut_iou < stage.cut_axis_1d_iou:
+    if cut_iou < _DIAGONAL_CUT_AXIS_1D_IOU:
         return None
-    if stage.require_outer_perp_edge:
-        aligned = False
-        for axis in cut_axes:
-            perp = 1 - axis
-            tol = fine.seam_tol[perp]
-            if (
-                abs(fine.box[perp] - coarse.box[perp]) <= tol
-                or abs(fine.box[perp + 2] - coarse.box[perp + 2]) <= tol
-            ):
-                aligned = True
-        if not aligned:
-            return None
+    aligned = False
+    for axis in cut_axes:
+        perp = 1 - axis
+        tol = fine.seam_tol[perp]
+        if (
+            abs(fine.box[perp] - coarse.box[perp]) <= tol
+            or abs(fine.box[perp + 2] - coarse.box[perp + 2]) <= tol
+        ):
+            aligned = True
+    if not aligned:
+        return None
     return 0.5 * (ios + cut_iou)
 
 
-def _covis_score(a: _Obs, b: _Obs, stage, threshold: float, *, diagonal: bool) -> float | None:
-    """Co-visible match: clipped IoU, optional sliver rescue, optional diagonal absorption."""
+def _covis_score(a: _Obs, b: _Obs, threshold: float, *, diagonal: bool) -> float | None:
+    """Co-visible match: clipped IoU, sliver rescue, and optional diagonal absorption."""
     if not _positive_overlap(a.box, b.box):
         return None
-    ext = _extension(a, b, stage.enable_boundary_extension_check)
+    ext = _extension(a, b)
     if ext.vetoed:
         return None
     scores: list[float] = []
@@ -347,8 +360,8 @@ def _covis_score(a: _Obs, b: _Obs, stage, threshold: float, *, diagonal: bool) -
     av = _clip(a.box, shared) if shared is not None else None
     bv = _clip(b.box, shared) if shared is not None else None
     if av is not None and bv is not None:
-        min_x = stage.min_covis_dim_px * min(a.scale[0], b.scale[0])
-        min_y = stage.min_covis_dim_px * min(a.scale[1], b.scale[1])
+        min_x = _MIN_COVIS_DIM_PX * min(a.scale[0], b.scale[0])
+        min_y = _MIN_COVIS_DIM_PX * min(a.scale[1], b.scale[1])
         if (
             av[2] - av[0] >= min_x
             and av[3] - av[1] >= min_y
@@ -358,14 +371,13 @@ def _covis_score(a: _Obs, b: _Obs, stage, threshold: float, *, diagonal: bool) -
             clipped_iou = box_iou(av, bv)
             if clipped_iou >= threshold:
                 scores.append(clipped_iou)
-            if stage.enable_sliver_rescue:
-                axes = {_AXIS_OF_SIDE[side] for _, _, side in ext.verified}
-                rescued = _sliver_score(av, bv, axes, stage)
-                if rescued is not None:
-                    scores.append(rescued)
+            axes = {_AXIS_OF_SIDE[side] for _, _, side in ext.verified}
+            rescued = _sliver_score(av, bv, axes)
+            if rescued is not None:
+                scores.append(rescued)
     if diagonal:
         for fine, coarse in ((a, b), (b, a)):
-            absorbed = _diagonal_score(fine, coarse, stage)
+            absorbed = _diagonal_score(fine, coarse)
             if absorbed is not None:
                 scores.append(absorbed)
     return max(scores) if scores else None
@@ -375,13 +387,11 @@ def _intra_edge(a: _Obs, b: _Obs, stage: IntraLevelConfig) -> float | None:
     if not stage.class_agnostic and a.class_id != b.class_id:
         return None
     if a.slice_id == b.slice_id:
-        if not stage.enable_same_slice_matching or not _positive_overlap(a.box, b.box):
+        if not _positive_overlap(a.box, b.box):
             return None
         iou = box_iou(a.box, b.box)
         return iou if iou >= stage.same_slice_iou_threshold else None
-    if not stage.enable_overlap_matching:
-        return None
-    return _covis_score(a, b, stage, stage.covis_iou_threshold, diagonal=False)
+    return _covis_score(a, b, stage.covis_iou_threshold, diagonal=False)
 
 
 def _cross_edge(a: _Obs, b: _Obs, stage: CrossLevelConfig) -> float | None:
@@ -390,15 +400,11 @@ def _cross_edge(a: _Obs, b: _Obs, stage: CrossLevelConfig) -> float | None:
     if not stage.class_agnostic and a.class_id != b.class_id:
         return None
     if a.whole and b.whole:
-        if not stage.enable_whole_box_matching or not _positive_overlap(a.box, b.box):
+        if not _positive_overlap(a.box, b.box):
             return None
         iou = box_iou(a.box, b.box)
         return iou if iou >= stage.iou_threshold else None
-    if not stage.enable_cut_bridging:
-        return None
-    return _covis_score(
-        a, b, stage, stage.covis_iou_threshold, diagonal=stage.enable_diagonal_cut_absorption
-    )
+    return _covis_score(a, b, stage.covis_iou_threshold, diagonal=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -485,21 +491,13 @@ def _fuse(values: list[float], weights: list[float], ids: list[int], mode: str) 
     return sum(v * w for v, w in zip(values, weights)) / total
 
 
-def _geometry_pool(members: Sequence[_Obs], stage, *, cross: bool) -> list[_Obs]:
-    pool = list(members)
+def _geometry_pool(members: Sequence[_Obs]) -> list[_Obs]:
     whole = [m for m in members if m.whole]
-    if stage.enable_whole_geometry_preference and whole:
-        pool = whole
-        if cross and stage.finest_whole_level_only:
-            finest = min(pool, key=lambda m: (-m.resolution, m.level)).level
-            pool = [m for m in pool if m.level == finest]
-    return pool
+    return whole if whole else list(members)
 
 
 def _resolve_box(members: Sequence[_Obs], stage, *, cross: bool) -> Box:
-    pool = _geometry_pool(members, stage, cross=cross)
-    if not stage.enable_edge_fusion:
-        return _best(pool).box
+    pool = _geometry_pool(members)
     envelope_axes: set[int] = set()
     if (
         not cross
@@ -510,7 +508,7 @@ def _resolve_box(members: Sequence[_Obs], stage, *, cross: bool) -> Box:
             envelope_axes.add(1)
         if all(m.seam_cut[TOP] or m.seam_cut[BOTTOM] for m in pool):
             envelope_axes.add(0)
-    weighting = cross and stage.enable_resolution_weighting
+    weighting = cross and stage.resolution_weight_power > 0.0
     coords: list[float] = []
     for side in SIDES:
         axis = _AXIS_OF_SIDE[side]
@@ -541,34 +539,22 @@ def _resolve_box(members: Sequence[_Obs], stage, *, cross: bool) -> Box:
     return (x1, y1, x2, y2)
 
 
-def _resolve_class(members: Sequence[_Obs], stage, *, cross: bool) -> int:
-    if not stage.enable_class_voting or stage.class_voting_mode == "max_score":
+def _resolve_class(members: Sequence[_Obs], stage) -> int:
+    if stage.class_voting_mode == "max_score":
         return _best(members).class_id
     whole = [m for m in members if m.whole]
     pool = whole if (stage.class_voting_mode == "whole_weighted" and whole) else list(members)
     totals: dict[int, float] = {}
-    if cross and stage.class_resolution_power:
-        voters = [m for m in pool if m.score > 0]
-        if not voters:
-            return min(m.class_id for m in pool)
-        finest = max(m.resolution for m in voters)
-        for m in voters:
-            weight = (m.resolution / finest) ** stage.class_resolution_power
-            totals[m.class_id] = totals.get(m.class_id, 0.0) + m.score * weight
-    else:
-        for m in pool:
-            totals[m.class_id] = totals.get(m.class_id, 0.0) + m.score
+    for m in pool:
+        totals[m.class_id] = totals.get(m.class_id, 0.0) + m.score
     return min(totals, key=lambda c: (-totals[c], c))
 
 
 def _resolve_score(members: Sequence[_Obs], stage) -> float:
-    if not stage.enable_score_aggregation or stage.score_aggregation_mode == "max":
+    if stage.score_aggregation_mode == "max":
         return max(m.score for m in members)
     whole = [m for m in members if m.whole]
-    peak = max(m.score for m in (whole or members))
-    if stage.score_aggregation_mode == "consensus_boost":
-        return min(1.0, peak + 0.02 * (len(members) - 1) * (1.0 - peak))
-    return peak
+    return max(m.score for m in (whole or members))
 
 
 def _resolve_cluster(members: Sequence[_Obs], stage, *, cross: bool) -> tuple[Box, int, float]:
@@ -577,7 +563,7 @@ def _resolve_cluster(members: Sequence[_Obs], stage, *, cross: bool) -> tuple[Bo
         return member.box, member.class_id, member.score
     return (
         _resolve_box(members, stage, cross=cross),
-        _resolve_class(members, stage, cross=cross),
+        _resolve_class(members, stage),
         _resolve_score(members, stage),
     )
 
@@ -611,19 +597,22 @@ def _merged_classes(class_id: int, members: Sequence[_Obs]) -> tuple[int, ...]:
 # --------------------------------------------------------------------------- #
 
 
+def _verify_threshold(stage, *, cross: bool) -> float:
+    if cross:
+        return min(stage.iou_threshold, stage.covis_iou_threshold) * _VERIFY_COVIS_RATIO
+    return min(stage.same_slice_iou_threshold, stage.covis_iou_threshold) * _VERIFY_COVIS_RATIO
+
+
 def _verifies(member: _Obs, box: Box, members: Sequence[_Obs], stage, *, cross: bool) -> bool:
     clipped = _clip(box, member.window)
-    if clipped is not None and box_iou(member.box, clipped) >= stage.verify_covis_iou:
+    if clipped is not None and box_iou(member.box, clipped) >= _verify_threshold(stage, cross=cross):
         return True
-    on_rescue_path = stage.enable_cut_bridging if cross else stage.enable_overlap_matching
-    if not on_rescue_path:
-        return False
-    if stage.enable_sliver_rescue and clipped is not None:
+    if clipped is not None:
         for other in members:
             same_view = member.level == other.level if cross else member.slice_id == other.slice_id
             if same_view or not _positive_overlap(member.box, other.box):
                 continue
-            extension = _extension(member, other, stage.enable_boundary_extension_check)
+            extension = _extension(member, other)
             if extension.vetoed:
                 continue
             axes = set()
@@ -632,11 +621,11 @@ def _verifies(member: _Obs, box: Box, members: Sequence[_Obs], stage, *, cross: 
                 margin = max(member.seam_tol[axis], other.seam_tol[axis])
                 if local is member and _extends_beyond(box, member.window, side, margin):
                     axes.add(axis)
-            if _sliver_score(member.box, clipped, axes, stage) is not None:
+            if _sliver_score(member.box, clipped, axes) is not None:
                 return True
-    if cross and stage.enable_diagonal_cut_absorption:
+    if cross:
         return any(
-            other is not member and _diagonal_score(member, other, stage) is not None
+            other is not member and _diagonal_score(member, other) is not None
             for other in members
         )
     return False
@@ -675,22 +664,17 @@ def _cluster(obs: list[_Obs], stage, *, cross: bool, exhaustive: bool) -> list[l
             x = root[x]
         return x
 
-    check_exclusivity = stage.enable_transitive_stitching and stage.enable_exclusivity_check
     for *_, i, j in edges:
         ri, rj = find(i), find(j)
         if ri == rj:
             continue
-        gi, gj = groups[ri], groups[rj]
-        if not stage.enable_transitive_stitching and (len(gi) > 1 or len(gj) > 1):
-            continue
-        left, right = [obs[k] for k in gi], [obs[k] for k in gj]
-        if check_exclusivity and _conflict(left, right, stage, cross=cross):
+        left, right = [obs[k] for k in groups[ri]], [obs[k] for k in groups[rj]]
+        if _conflict(left, right, stage, cross=cross):
             continue
         union = left + right
-        if stage.enable_cluster_verification:
-            box = _resolve_box(union, stage, cross=cross)
-            if not all(_verifies(m, box, union, stage, cross=cross) for m in union):
-                continue
+        box = _resolve_box(union, stage, cross=cross)
+        if not all(_verifies(m, box, union, stage, cross=cross) for m in union):
+            continue
         keep, drop = (ri, rj) if ri < rj else (rj, ri)
         root[drop] = keep
         groups[keep] = sorted(groups[keep] + groups.pop(drop), key=lambda k: obs[k].oid)
@@ -749,7 +733,6 @@ def merge_within_level(
                     classes=frozenset((pred.class_id,)),
                     slice_ids=(pred.slice_id,),
                     member_ids=(ids[k],),
-                    stage=stage,
                 )
             )
         obs.sort(key=lambda o: o.oid)
@@ -811,7 +794,6 @@ def merge_cross_level(
                 classes=frozenset(det.merged_class_ids),
                 slice_ids=det.source_slice_ids,
                 member_ids=det.member_ids,
-                stage=stage,
             )
         )
     obs.sort(key=lambda o: o.oid)

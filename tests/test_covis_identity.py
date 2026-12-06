@@ -74,20 +74,10 @@ def assert_inert(tmp_path, base_overrides, changes):
     "parents,changes",
     [
         # disabled parents
-        (["recombination.cross_level.enable_merge=false"], ["recombination.cross_level.iou_threshold=0.9", "recombination.cross_level.verify_covis_iou=0.95", "recombination.cross_level.enable_cut_bridging=false"]),
-        (["recombination.intra_level.enable_merge=false"], ["recombination.intra_level.seam_tolerance.min_px=2", "recombination.intra_level.enable_sliver_rescue=false", "recombination.intra_level.edge_fusion_mode=best_single"]),
-        # multiple disabled levels: bypassed bridging makes diagonal and its axis threshold inert
-        (["recombination.cross_level.enable_cut_bridging=false"], ["recombination.cross_level.enable_diagonal_cut_absorption=false", "recombination.cross_level.cut_axis_1d_iou=0.95"]),
-        (["recombination.cross_level.enable_cut_bridging=false"], ["recombination.cross_level.sliver_ios_threshold=0.1", "recombination.cross_level.covis_iou_threshold=0.9"]),
-        # disabled substeps
-        (["recombination.intra_level.enable_sliver_rescue=false"], ["recombination.intra_level.sliver_ios_threshold=0.1", "recombination.intra_level.corner_min_1d_iou=0.9"]),
-        (["recombination.cross_level.enable_cluster_verification=false"], ["recombination.cross_level.verify_covis_iou=0.9"]),
-        (["recombination.cross_level.enable_edge_fusion=false"], ["recombination.cross_level.edge_fusion_mode=weighted_median", "recombination.cross_level.resolution_weight_power=0.5", "recombination.cross_level.enable_resolution_weighting=false"]),
-        (["recombination.cross_level.enable_transitive_stitching=false"], ["recombination.cross_level.enable_exclusivity_check=false"]),
-        (["recombination.intra_level.enable_transitive_stitching=false"], ["recombination.intra_level.enable_exclusivity_check=false"]),
-        (["recombination.cross_level.class_voting_mode=max_score"], ["recombination.cross_level.class_resolution_power=1.5"]),
-        # no matching path: only singleton processing remains
-        (["recombination.intra_level.enable_same_slice_matching=false", "recombination.intra_level.enable_overlap_matching=false"], ["recombination.intra_level.verify_covis_iou=0.01", "recombination.intra_level.class_voting_mode=max_score", "recombination.intra_level.same_slice_iou_threshold=0.2"]),
+        (["recombination.cross_level.enable_merge=false"], ["recombination.cross_level.iou_threshold=0.9", "recombination.cross_level.covis_iou_threshold=0.9", "recombination.cross_level.cut_tolerance_px=20", "recombination.cross_level.enable_unresolved_cut_removal=false"]),
+        (["recombination.intra_level.enable_merge=false"], ["recombination.intra_level.same_slice_iou_threshold=0.9", "recombination.intra_level.covis_iou_threshold=0.8", "recombination.intra_level.edge_fusion_mode=best_single"]),
+        # disabled cut removal makes cut_tolerance_px inert
+        (["recombination.cross_level.enable_unresolved_cut_removal=false"], ["recombination.cross_level.cut_tolerance_px=10.0"]),
     ],
 )
 def test_inert_descendants_leave_sources_and_digests_equal(tmp_path, parents, changes):
@@ -117,42 +107,17 @@ def test_strict_tolerance_identity_follows_removal(tmp_path, remove):
         assert (config_hash(a, command) != config_hash(b, command)) == remove
 
 
-def test_shared_same_slice_threshold_stays_active_through_exclusivity(tmp_path):
-    shared = [
-        "recombination.intra_level.enable_same_slice_matching=false",
-        "recombination.intra_level.enable_overlap_matching=true",
-        "recombination.intra_level.enable_transitive_stitching=true",
-        "recombination.intra_level.enable_exclusivity_check=true",
-    ]
-    base = _cfg(tmp_path, shared)
-    changed = _cfg(tmp_path, [*shared, "recombination.intra_level.same_slice_iou_threshold=0.9"])
-    for scope in SCOPES:
-        assert recombination_hash(base, scope) != recombination_hash(changed, scope)
-    assert config_hash(base, "infer") != config_hash(changed, "infer")
-    # With the exclusivity check off as well, nothing can consult it.
-    assert_inert(
-        tmp_path,
-        [*shared, "recombination.intra_level.enable_exclusivity_check=false"],
-        ["recombination.intra_level.same_slice_iou_threshold=0.9"],
-    )
-
-
-def test_reenabling_a_rule_makes_its_settings_effective(tmp_path):
-    off = ["recombination.cross_level.enable_resolution_weighting=false"]
-    assert_inert(tmp_path, off, ["recombination.cross_level.resolution_weight_power=1.0"])
-    on_a = _cfg(tmp_path, ["recombination.cross_level.resolution_weight_power=1.0"])
-    on_b = _cfg(tmp_path, ["recombination.cross_level.resolution_weight_power=3.0"])
-    assert recombination_hash(on_a, "final_merge") != recombination_hash(on_b, "final_merge")
-    params = recombination_hash_full_source(on_a, "final_merge")["params"]
-    assert params["cross_level"]["resolution_weight_power"] == 1.0
-    assert "resolution_weight_power" not in recombination_hash_full_source(
-        _cfg(tmp_path, off), "final_merge"
-    )["params"]["cross_level"]
+def test_resolution_weight_power_zero_disables_weighting_and_moves_identity(tmp_path):
+    zero = _cfg(tmp_path, ["recombination.cross_level.resolution_weight_power=0.0"])
+    one = _cfg(tmp_path, ["recombination.cross_level.resolution_weight_power=1.0"])
+    assert recombination_hash(zero, "final_merge") != recombination_hash(one, "final_merge")
+    params = recombination_hash_full_source(zero, "final_merge")["params"]
+    assert params["cross_level"]["resolution_weight_power"] == 0.0
 
 
 def test_disabled_parent_alone_moves_identity(tmp_path):
     base = _cfg(tmp_path)
-    off = _cfg(tmp_path, ["recombination.intra_level.enable_whole_geometry_preference=false"])
+    off = _cfg(tmp_path, ["recombination.intra_level.enable_merge=false"])
     assert recombination_hash(base, "level_merge") != recombination_hash(off, "level_merge")
 
 
@@ -242,10 +207,10 @@ def test_hash_inspection_reports_inert_changes_as_equal(tmp_path, monkeypatch):
             "inspect",
             "config-compare",
             "@packaged",
-            "recombination.cross_level.enable_cut_bridging=false",
+            "recombination.cross_level.enable_unresolved_cut_removal=false",
             "@packaged",
-            "recombination.cross_level.enable_cut_bridging=false",
-            "recombination.cross_level.cut_axis_1d_iou=0.95",
+            "recombination.cross_level.enable_unresolved_cut_removal=false",
+            "recombination.cross_level.cut_tolerance_px=10.0",
             "--level",
             "by_hash",
             "--command",
@@ -259,7 +224,7 @@ def test_hash_inspection_reports_inert_changes_as_equal(tmp_path, monkeypatch):
     by_name = {hc["name"]: hc for hc in data["hash_comparisons"]}
     for name in ("config_hash", "recombination_hash.level_merge", "recombination_hash.final_merge"):
         assert by_name[name]["equal"] is True, name
-    assert any(d["path"] == "recombination.cross_level.cut_axis_1d_iou" for d in data["differences"])
+    assert any(d["path"] == "recombination.cross_level.cut_tolerance_px" for d in data["differences"])
 
 
 def test_sidecar_publishes_the_exact_hash_sources(tmp_path):

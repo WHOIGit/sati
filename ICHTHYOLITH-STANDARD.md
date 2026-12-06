@@ -40,7 +40,8 @@ dataset, copy it to `configs/experiment/v1/<dataset>/` and change `data.source`.
   2026-12-06): `cross_level.resolution_weight_power: 0.5`,
   `intra_level.cut_only_perp_mode: envelope`,
   `intra_level.same_slice_iou_threshold: 0.60`, and
-  `cross_level.{covis_iou_threshold: 0.35, verify_covis_iou: 0.30}`.
+  `cross_level.covis_iou_threshold: 0.35` (dormant/flat guard constants are
+  internal to `sati.recombination`).
 - **Edge removal:** removing boxes still on an interior tile edge after merging
   cleared nearly all remaining duplicates at no mAP cost (legacy suppressor).
 

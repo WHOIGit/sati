@@ -1,71 +1,39 @@
 # covis_fusion v2 (the only recombination algorithm; its name is provenance).
-# Each stage reads only its own block. Every enable_* switch defaults to true;
-# disabling a parent makes its descendants inert (and absent from hashes).
-# The input confidence cutoff lives at prediction.confidence_threshold.
+# Each stage reads only its own block. The input confidence cutoff lives at
+# prediction.confidence_threshold.
+#
+# Values that effectively disable a feature (no redundant enable_* wrappers):
+#   enable_merge: false                  -> bypasses the entire stage
+#   class_agnostic: false                -> requires identical class_id to merge
+#   same_slice_iou_threshold: 1.0        -> disables same-slice dedup (exact matches only)
+#   edge_fusion_mode: best_single        -> disables coordinate averaging across views
+#   class_voting_mode: max_score         -> disables weighted class voting (highest score wins)
+#   score_aggregation_mode: max          -> disables whole-view score preference
+#   resolution_weight_power: 0.0         -> disables finer-level resolution weighting
+#   enable_unresolved_cut_removal: false -> keeps finals still strictly cut by a tile border
+#                                           (recommended only at <= 1% tile overlap)
+#
+# Internal guards (seam tolerance, transitive stitching, exclusivity, cluster
+# verification, boundary extension check, sliver rescue, diagonal cut absorption,
+# and whole-geometry preference) remain active with fixed constants in
+# sati.recombination.
 intra_level:
   enable_merge: true
   class_agnostic: true
-  enable_same_slice_matching: true
-  enable_overlap_matching: true
-  enable_boundary_extension_check: true
-  enable_sliver_rescue: true
-  enable_transitive_stitching: true
-  enable_exclusivity_check: true
-  enable_cluster_verification: true
-  enable_edge_fusion: true
-  enable_whole_geometry_preference: true
-  enable_class_voting: true
-  enable_score_aggregation: true
   same_slice_iou_threshold: 0.60
   covis_iou_threshold: 0.50
-  min_covis_dim_px: 3.0
-  seam_tolerance:
-    rel_box_fraction: 0.15
-    min_px: 14.0
-    max_px: 32.0
-  sliver_ios_threshold: 0.80
-  perp_axis_1d_iou: 0.60
-  corner_min_1d_iou: 0.45
-  verify_covis_iou: 0.40
-  edge_fusion_mode: weighted_mean
-  cut_only_perp_mode: envelope
-  class_voting_mode: whole_weighted
-  score_aggregation_mode: max_whole_preferred
+  edge_fusion_mode: weighted_mean        # weighted_mean | weighted_median | best_single
+  cut_only_perp_mode: envelope           # envelope | fuse_uncut
+  class_voting_mode: whole_weighted      # whole_weighted | all_weighted | max_score
+  score_aggregation_mode: max_whole_preferred  # max_whole_preferred | max
 cross_level:
   enable_merge: true
   class_agnostic: true
-  enable_whole_box_matching: true
-  enable_cut_bridging: true
-  enable_boundary_extension_check: true
-  enable_sliver_rescue: true
-  enable_diagonal_cut_absorption: true
-  enable_transitive_stitching: true
-  enable_exclusivity_check: true
-  enable_cluster_verification: true
-  enable_edge_fusion: true
-  enable_whole_geometry_preference: true
-  enable_resolution_weighting: true
-  enable_class_voting: true
-  enable_score_aggregation: true
-  enable_unresolved_cut_removal: true
   iou_threshold: 0.45
   covis_iou_threshold: 0.35
-  min_covis_dim_px: 3.0
-  cut_tolerance_px: 2.5
-  seam_tolerance:
-    rel_box_fraction: 0.15
-    min_px: 14.0
-    max_px: 32.0
-  sliver_ios_threshold: 0.80
-  perp_axis_1d_iou: 0.60
-  corner_min_1d_iou: 0.45
-  diagonal_ios_threshold: 0.85
-  cut_axis_1d_iou: 0.70
-  require_outer_perp_edge: true
-  verify_covis_iou: 0.30
-  edge_fusion_mode: weighted_mean
-  resolution_weight_power: 0.5
-  finest_whole_level_only: false
-  class_voting_mode: whole_weighted
-  class_resolution_power: 0.0
-  score_aggregation_mode: max_whole_preferred
+  resolution_weight_power: 0.5           # 0.0 disables resolution weighting
+  edge_fusion_mode: weighted_mean        # weighted_mean | weighted_median | best_single
+  class_voting_mode: whole_weighted      # whole_weighted | all_weighted | max_score
+  score_aggregation_mode: max_whole_preferred  # max_whole_preferred | max
+  enable_unresolved_cut_removal: true
+  cut_tolerance_px: 2.5                  # <= 14.0 (internal seam tolerance min_px)

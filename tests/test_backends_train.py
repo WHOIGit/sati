@@ -623,7 +623,7 @@ def test_training_kwargs_ignore_prediction_and_fusion_settings(tmp_path, monkeyp
             "prediction.iou=0.3",
             "prediction.agnostic_nms=true",
             "recombination.intra_level.enable_merge=false",
-            "recombination.cross_level.enable_cut_bridging=false",
+            "recombination.cross_level.enable_unresolved_cut_removal=false",
         ],
     )
     for cfg in (base, changed):

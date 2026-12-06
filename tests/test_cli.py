@@ -974,9 +974,9 @@ def test_cli_schema_validation_errors_exit_cleanly_with_code_1(tmp_path):
                 str(dummy_ckpt),
                 "--input",
                 str(dummy_img),
-                "recombination.cross_level.verify_covis_iou=0.9",
+                "recombination.cross_level.cut_tolerance_px=20",
             ],
-            "verify_covis_iou",
+            "cut_tolerance_px",
         ),
         (
             [

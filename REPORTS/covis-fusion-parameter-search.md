@@ -485,3 +485,44 @@ levels; 125,205 cached slice predictions across 4 Parquets, 12.67 MB total)**.
 - `stage_a_ablations.json`, `study_half2x.db`, `stage_b_optuna_summary.json`
 - `stage_c_sensitivity.json`, `stage_c_transfer_decompose.json`, `stage_c_verification.json`
 - `half2x_results.html` — cross-pyramid comparison chart
+
+
+---
+
+## 2026-12-06 09:46 EST — Low-overlap stress test (`25%` down to `0%`)
+
+### Setup
+
+Ran `SCRATCH/covis-low-overlap/run_low_overlap_eval.py` with `best.a5b2fe.pt`
+and the newly committed defaults (`d13f9d6`) across **6 overlap ratios (`25%`,
+`10%`, `5%`, `2%`, `1%`, `0%`)** on all 62 frames (`val43` + unseen
+`holdout_p21`, `1/3`-step pyramid), toggling each guard off one-at-a-time at
+every overlap (`SCRATCH/covis-low-overlap/low_overlap_results.json`).
+
+### Overlap Curve (`00_new_defaults`)
+
+| Split | Overlap (strip) | Slices | mAP50-95 | mAP_ag | Dets | cut_rm | ov25 | Δag `no_bridge` | Δag `no_cut_rm` | Δag `no_excl` | Δag `no_verify` | Δag `no_sliv` / `no_bext` / `no_diag` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`val43`** | `25%` (256 px) | 734 | 0.5015 | 0.7827 | 2,274 | 41 | 1 | `0.0000` | `+0.0006` | `0.0000` | `0.0000` | `0.0000 / 0.0000 / 0.0000` |
+| | `10%` (102 px) | 580 | 0.4958 | 0.7742 | 2,257 | 43 | 5 | `0.0000` | `-0.0004` | `0.0000` | `0.0000` | `-0.0002 / 0.0000 / 0.0000` |
+| | `5%` (51 px) | 547 | 0.4970 | 0.7703 | 2,239 | 39 | 3 | `-0.0015` | `-0.0003` | `-0.0004` | `0.0000` | `0.0000 / 0.0000 / 0.0000` |
+| | `2%` (20 px) | 538 | 0.4826 | 0.7597 | 2,246 | 46 | 3 | **`-0.0049`** | `-0.0003` | **`-0.0045`** | **`-0.0013`** | `0.0000 / 0.0000 / 0.0000` |
+| | `1%` (10 px) | 522 | 0.4678 | 0.7552 | 2,209 | 54 | 3 | **`-0.0082`** | **`+0.0074`** | **`-0.0052`** | `0.0000` | `0.0000 / 0.0000 / 0.0000` |
+| | `0%` (0 px) | 516 | 0.4742 | 0.7477 | 2,159 | 151 | 1 | **`-0.0131`** | **`+0.0070`** | `-0.0012` | `0.0000` | `0.0000 / 0.0000 / 0.0000` |
+| **`holdout_p21`** | `25%` (256 px) | 990 | 0.5133 | 0.9367 | 4,091 | 68 | 12 | `0.0000` | `-0.0001` | `0.0000` | `0.0000` | `0.0000 / 0.0000 / 0.0000` |
+| | `10%` (102 px) | 762 | 0.5307 | 0.9602 | 4,101 | 75 | 12 | `0.0000` | `-0.0003` | `-0.0001` | `-0.0001` | `0.0000 / 0.0000 / 0.0000` |
+| | `5%` (51 px) | 709 | 0.4943 | 0.9256 | 4,079 | 60 | 10 | `-0.0016` | `-0.0002` | **`-0.0045`** | `-0.0001` | `-0.0001 / 0.0000 / 0.0000` |
+| | `2%` (20 px) | 675 | 0.4938 | 0.9103 | 4,062 | 60 | 10 | **`-0.0155`** | `-0.0003` | **`-0.0038`** | **`-0.0010`** | `0.0000 / 0.0000 / 0.0000` |
+| | `1%` (10 px) | 673 | 0.4924 | 0.9039 | 4,021 | 90 | 8 | **`-0.0119`** | **`+0.0085`** | **`-0.0047`** | `-0.0002` | `0.0000 / 0.0000 / 0.0000` |
+| | `0%` (0 px) | 673 | 0.4951 | 0.9008 | 3,930 | 245 | 6 | **`-0.0129`** | **`+0.0068`** | `-0.0020` | `0.0000` | `0.0000 / 0.0000 / 0.0000` |
+
+### Key Insights
+
+1. **Graceful degradation all the way to `0%` overlap — thanks to Stage 2 `cut_bridging`**:
+   - Even with `0 px` interior tile overlap, `covis_fusion` never collapses (`val43 mAP_ag = 0.7477`, `holdout_p21 mAP_ag = 0.9008`, `ov25 = 1 / 6`), because `cross_level` cut-bridging uses coarse `1/9` whole boxes to absorb cut `1/3` halves (disabling `cut_bridging` at `0%` orphans `856` additional cut boxes on `holdout_p21` and drops `mAP_ag` by `-0.013` to `-0.016`).
+2. **Where low overlap actually breaks (`<= 1%` overlap)**:
+   - At `<= 1%` overlap (`<= 10 px` strip), small seam-straddling fossils are cut in every `1/3` tile AND too small to be detected at `1/9` scale — so `enable_unresolved_cut_removal` flips from helping (`>= 2%`) to deleting `54–245` unique true positives (`no_cut_removal` gains `+0.007` to `+0.0085` `mAP_ag` at `1%` and `0%`).
+   - Dropping below `10%` overlap also saves very few slices (`5%` saves only `6–7%`; `0%` saves only `11–12%`), confirming `10%` as the right operational knee.
+3. **Implications for config simplification**:
+   - **Proven essential across overlaps**: `cut_bridging`, `exclusivity_check`, `cluster_verification` (wakes up at `2%`: `-0.0013` / `-0.0010`), and `enable_unresolved_cut_removal` (must stay toggleable because `<= 1%` overlap wants it `false`).
+   - **Proven dormant even at `0%–2%` overlap**: `sliver_rescue` (3 knobs × 2 stages), `boundary_extension_check`, `diagonal_cut_absorption` (3 knobs), and `min_covis_dim_px` (`1.0` vs `3.0` was `0.0000` across all 12 runs) — strong candidates to demote from user-facing config to fixed internal constants while keeping the guard code active.

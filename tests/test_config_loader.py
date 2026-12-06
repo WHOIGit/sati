@@ -381,15 +381,11 @@ def test_recombination_defaults_are_covis_fusion(tmp_path):
     assert rec == RecombinationConfig()
     assert cfg.prediction.confidence_threshold == 0.05
     intra, cross = rec.intra_level, rec.cross_level
-    switches = {
-        stage_name: [n for n in type(stage).model_fields if n.startswith("enable_")]
-        for stage_name, stage in (("intra", intra), ("cross", cross))
-    }
-    assert (len(switches["intra"]), len(switches["cross"])) == (12, 15)
-    assert all(getattr(intra, n) for n in switches["intra"])
-    assert all(getattr(cross, n) for n in switches["cross"])
+    assert len(type(intra).model_fields) == 8
+    assert len(type(cross).model_fields) == 10
+    assert intra.enable_merge and cross.enable_merge
+    assert cross.enable_unresolved_cut_removal
     assert (intra.covis_iou_threshold, cross.covis_iou_threshold) == (0.50, 0.35)
-    assert (intra.verify_covis_iou, cross.verify_covis_iou) == (0.40, 0.30)
     assert intra.same_slice_iou_threshold == 0.60 and intra.cut_only_perp_mode == "envelope"
     assert cross.iou_threshold == 0.45 and cross.cut_tolerance_px == 2.5
     assert cross.resolution_weight_power == 0.5
@@ -400,47 +396,38 @@ def test_nested_stage_overrides_compose(tmp_path):
     cfg = _resolve(
         [
             "recombination.cross_level.enable_merge=false",
-            "recombination.intra_level.seam_tolerance.min_px=10",
+            "recombination.intra_level.same_slice_iou_threshold=0.75",
             "prediction.confidence_threshold=0.2",
         ],
         base_dir=tmp_path,
     )
     assert cfg.recombination.cross_level.enable_merge is False
-    assert cfg.recombination.intra_level.seam_tolerance.min_px == 10
+    assert cfg.recombination.intra_level.same_slice_iou_threshold == 0.75
     assert cfg.prediction.confidence_threshold == 0.2
 
 
 def test_cross_field_relations_apply_only_to_active_consumers(tmp_path):
     with pytest.raises(ValidationError):
-        _resolve(["recombination.cross_level.verify_covis_iou=0.9"], base_dir=tmp_path)
-    with pytest.raises(ValidationError):
-        _resolve(["recombination.intra_level.corner_min_1d_iou=0.9"], base_dir=tmp_path)
-    with pytest.raises(ValidationError):
         _resolve(["recombination.cross_level.cut_tolerance_px=20"], base_dir=tmp_path)
-    with pytest.raises(ValidationError):
-        _resolve(["recombination.intra_level.seam_tolerance.min_px=40"], base_dir=tmp_path)
-    # Inert under a bypassed parent: accepted, recorded, not validated.
+    # Inert when unresolved cut removal is off: accepted, recorded, not validated.
     cfg = _resolve(
         [
-            "recombination.cross_level.enable_cluster_verification=false",
-            "recombination.cross_level.verify_covis_iou=0.9",
-            "recombination.intra_level.enable_sliver_rescue=false",
-            "recombination.intra_level.corner_min_1d_iou=0.9",
             "recombination.cross_level.enable_unresolved_cut_removal=false",
             "recombination.cross_level.cut_tolerance_px=20",
         ],
         base_dir=tmp_path,
     )
-    assert cfg.recombination.cross_level.verify_covis_iou == 0.9
+    assert cfg.recombination.cross_level.cut_tolerance_px == 20.0
     # A bypassed stage accepts enabled child flags and otherwise-invalid children.
     cfg = _resolve(
         [
-            "recombination.intra_level.enable_merge=false",
-            "recombination.intra_level.verify_covis_iou=0.9",
+            "recombination.cross_level.enable_merge=false",
+            "recombination.cross_level.cut_tolerance_px=20",
         ],
         base_dir=tmp_path,
     )
-    assert cfg.recombination.intra_level.enable_overlap_matching is True
+    assert cfg.recombination.cross_level.enable_unresolved_cut_removal is True
+    assert cfg.recombination.cross_level.cut_tolerance_px == 20.0
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]

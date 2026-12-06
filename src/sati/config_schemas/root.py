@@ -37,7 +37,6 @@ from sati.config_schemas.recombination import (
     CrossLevelConfig,
     IntraLevelConfig,
     RecombinationConfig,
-    SeamToleranceConfig,
 )
 
 
@@ -413,7 +412,6 @@ __all__ = [
     "ResolvedPath",
     "ResolvedString",
     "ResultsConfig",
-    "SeamToleranceConfig",
     "RootConfig",
     "RuntimeConfig",
     "SatiRuntimeConfig",

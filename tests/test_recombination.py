@@ -40,7 +40,7 @@ CUTOFF = 0.05
 
 
 def rec(**dotted) -> RecombinationConfig:
-    """``rec(intra_level__enable_merge=False, cross_level__seam_tolerance__min_px=4)``."""
+    """``rec(intra_level__enable_merge=False, cross_level__cut_tolerance_px=4)``."""
     tree: dict = {}
     for key, value in dotted.items():
         node = tree
@@ -112,8 +112,7 @@ def approx_box(box, expected, tol=1e-6):
     return all(abs(a - b) <= tol for a, b in zip(box, expected))
 
 
-def obs(oid, box, *, score=0.5, cls=0, window=(0, 0, 1000, 1000), stage=None, level=0, scale=(1.0, 1.0)):
-    stage = stage or IntraLevelConfig()
+def obs(oid, box, *, score=0.5, cls=0, window=(0, 0, 1000, 1000), level=0, scale=(1.0, 1.0)):
     domain = (1000.0 * scale[0], 1000.0 * scale[1])
     return _make_obs(
         oid=oid,
@@ -128,7 +127,6 @@ def obs(oid, box, *, score=0.5, cls=0, window=(0, 0, 1000, 1000), stage=None, le
         classes=frozenset((cls,)),
         slice_ids=(oid,),
         member_ids=(oid,),
-        stage=stage,
     )
 
 
@@ -172,8 +170,9 @@ def test_same_slice_conflict_blocks_a_transitive_union():
     result = run(_same_slice_conflict(plan), plan)
     sizes = sorted(len(d.source_slice_ids) for d in result.level_detections)
     assert sizes == [1, 2]
-    unguarded = run(_same_slice_conflict(plan), plan, rec(intra_level__enable_exclusivity_check=False))
-    assert len(unguarded.level_detections) == 1
+    # Lowering same_slice_iou_threshold below A1/A2's 0.538 IoU allows all three to merge.
+    merged = run(_same_slice_conflict(plan), plan, rec(intra_level__same_slice_iou_threshold=0.50))
+    assert len(merged.level_detections) == 1
 
 
 def test_same_slice_duplicates_merge_at_the_same_slice_threshold():
@@ -181,7 +180,8 @@ def test_same_slice_duplicates_merge_at_the_same_slice_threshold():
     dupes = [pred(plan, 0, (100, 100, 200, 200), 0.9, 0), pred(plan, 0, (102, 100, 202, 200), 0.8, 1)]
     (det,) = run(dupes, plan).level_detections
     assert det.class_id == 0 and det.merged_class_ids == (0, 1) and det.member_ids == (0, 1)
-    off = run(dupes, plan, rec(intra_level__enable_same_slice_matching=False))
+    # Setting same_slice_iou_threshold=1.0 disables same-slice dedup for non-identical boxes.
+    off = run(dupes, plan, rec(intra_level__same_slice_iou_threshold=1.0))
     assert len(off.level_detections) == 2
 
 
@@ -213,9 +213,8 @@ def test_pulled_back_misclassified_tip_defers_to_the_whole_view():
     (det,) = result.level_detections
     assert approx_box(det.bbox_level_xyxy, (400, 100, 480, 300))
     assert (det.class_id, det.score, det.merged_class_ids) == (0, 0.6, (0, 1))
-    # 8 px is seam-cut (<= 14) but not strict-cut (> 2.5): alone, the tip survives
-    # strict-cut final removal.
-    alone = run(_tip_scenario(plan), plan, rec(intra_level__enable_overlap_matching=False))
+    # 8 px is seam-cut (<= 14) but not strict-cut (> 2.5): bypassed intra-level keeps both.
+    alone = run(_tip_scenario(plan), plan, rec(intra_level__enable_merge=False))
     assert len(alone.final_detections) == 2
     assert alone.cut_removed == 0
 
@@ -251,16 +250,13 @@ def _bridge(plan):
 
 def test_coarse_whole_bridges_two_fine_cuts():
     plan = two_levels()
-    no_stitch = rec(intra_level__enable_overlap_matching=False)
+    no_stitch = rec(intra_level__enable_merge=False)
     result = run(_bridge(plan), plan, no_stitch)
     assert len([d for d in result.level_detections if d.level == 0]) == 2
     (final,) = result.final_detections
     assert final.source_levels == (0, 1) and final.source_slice_ids == (0, 1, 2)
     assert approx_box(final.bbox_fullres_xyxy, (300, 100, 700, 300), tol=1e-3)
     assert result.cut_removed == 0
-    off = run(_bridge(plan), plan, rec(intra_level__enable_overlap_matching=False, cross_level__enable_cut_bridging=False))
-    assert len(off.final_detections) == 1  # the coarse whole alone; both strict-cut fragments removed
-    assert off.cut_removed == 2
 
 
 def test_exclusivity_keeps_two_whole_detections_of_one_level_apart():
@@ -270,11 +266,9 @@ def test_exclusivity_keeps_two_whole_detections_of_one_level_apart():
         pred(plan, 0, (120, 100, 220, 200), 0.8),
         pred(plan, 2, (110, 100, 210, 200), 0.7),
     ]
-    separate = rec(intra_level__enable_same_slice_matching=False)
+    separate = rec(intra_level__same_slice_iou_threshold=1.0)
     result = run(preds, plan, separate)
     assert sorted(len(f.source_levels) for f in result.final_detections) == [1, 2]
-    joined = run(preds, plan, rec(intra_level__enable_same_slice_matching=False, cross_level__enable_exclusivity_check=False))
-    assert len(joined.final_detections) == 1
 
 
 def _diagonal(plan, *, small=True):
@@ -298,8 +292,6 @@ def test_diagonal_tip_is_absorbed_but_the_nested_small_box_is_not():
     assert absorbed.source_slice_ids == (0, 2) and absorbed.class_id == 0
     assert approx_box(absorbed.bbox_fullres_xyxy, (300, 100, 700, 300), tol=1e-3)
     assert by_levels[0].class_id == 1  # the small box keeps its own detection
-    off = run(_diagonal(plan, small=False), plan, rec(cross_level__enable_diagonal_cut_absorption=False))
-    assert sorted(f.source_levels for f in off.final_detections) == [(1,)]  # tip strict-cut, removed
 
 
 def test_guarded_diagonal_absorption_rejects_a_narrow_cut_axis_span():
@@ -320,16 +312,12 @@ def test_missing_corner_viewport_approximation():
     assert det.viewport_level_xyxy == (0.0, 0.0, 973.0, 973.0)  # includes the missing corner
 
 
-def test_stage_local_cut_tolerance_leaves_level_rows_identical():
+def test_pulled_back_fine_tip_bridges_to_coarse_whole_view():
     plan = two_levels()
-    # Fine tip pulled back 8 px from the tile-1 border; coarse whole view.
+    # Fine tip pulled back 8 px from the tile-1 border (<= internal seam_min_px=14); coarse whole view.
     preds = [pred(plan, 1, (469, 100, 600, 300), 0.9, 0), pred(plan, 2, (300, 100, 600, 300), 0.7, 0)]
-    wide = run(preds, plan)
-    narrow = run(preds, plan, rec(cross_level__seam_tolerance__min_px=4.0, cross_level__seam_tolerance__rel_box_fraction=0.0, cross_level__cut_tolerance_px=2.0))
-    assert wide.level_detections == narrow.level_detections
-    # 8 px seam-cut at min_px 14 -> bridged; at 4 px both are whole and IoU-matched poorly.
-    assert [f.source_levels for f in wide.final_detections] == [(0, 1)]
-    assert sorted(f.source_levels for f in narrow.final_detections) == [(0,), (1,)]
+    result = run(preds, plan)
+    assert [f.source_levels for f in result.final_detections] == [(0, 1)]
 
 
 def test_lift_uses_realized_per_axis_scale():
@@ -399,11 +387,11 @@ def _random_plan():
     "recombination",
     [
         RecombinationConfig(),
-        rec(intra_level__enable_transitive_stitching=False, cross_level__enable_cluster_verification=False),
-        rec(intra_level__enable_boundary_extension_check=False, cross_level__enable_boundary_extension_check=False, intra_level__class_agnostic=False),
-        rec(intra_level__edge_fusion_mode="weighted_median", cross_level__edge_fusion_mode="best_single", cross_level__finest_whole_level_only=True),
+        rec(intra_level__class_agnostic=False, cross_level__class_agnostic=False),
+        rec(intra_level__edge_fusion_mode="weighted_median", cross_level__edge_fusion_mode="best_single", cross_level__resolution_weight_power=0.0),
+        rec(intra_level__cut_only_perp_mode="fuse_uncut", cross_level__enable_unresolved_cut_removal=False),
     ],
-    ids=["defaults", "direct-pairs", "no-veto-class-aware", "modes"],
+    ids=["defaults", "class-aware", "modes", "fuse-uncut-keep-cuts"],
 )
 def test_spatial_index_matches_exhaustive_oracle(seed, recombination):
     plan = _random_plan()
@@ -463,79 +451,44 @@ def test_bypassed_stages_pass_through_each_prediction():
     ]
 
 
-def test_transitive_stitching_off_accepts_disjoint_direct_pairs_only():
-    plan = three_tiles()
-    preds = clipped_preds(plan, (400, 100, 1000, 300))
-    direct = rec(intra_level__enable_transitive_stitching=False, cross_level__enable_unresolved_cut_removal=False)
-    levels = run(preds, plan, direct).level_detections
-    assert sorted(len(d.member_ids) for d in levels) == [1, 2]
-
-
 def test_boundary_extension_veto():
     plan = two_tiles()
-    # Slice 1's box extends past tile 0's right border, but tile 0's box stops 17 px short.
+    # Slice 1's box extends past tile 0's right border, but tile 0's box stops 17 px short (> 14 px seam tol).
     preds = [pred(plan, 0, (463, 100, 495, 200), 0.9), pred(plan, 1, (465, 100, 530, 200), 0.8)]
     assert len(run(preds, plan).level_detections) == 2
-    assert len(run(preds, plan, rec(intra_level__enable_boundary_extension_check=False)).level_detections) == 1
 
 
 def test_sliver_rescue_matches_a_deeply_pulled_back_tip():
     plan = two_tiles()
-    preds = _tip_scenario(plan, pullback=11)  # clipped IoU 8/19 < 0.5
+    preds = _tip_scenario(plan, pullback=11)  # clipped IoU 8/19 < 0.5, rescued by sliver check
     assert len(run(preds, plan).level_detections) == 1
-    assert len(run(preds, plan, rec(intra_level__enable_sliver_rescue=False)).level_detections) == 2
 
 
-def test_cluster_verification_rejects_an_inconsistent_union():
-    plan = two_tiles()
-    preds = [pred(plan, 0, (463, 100, 495, 200), 0.9), pred(plan, 1, (465, 100, 540, 200), 0.8)]
-    no_veto = rec(intra_level__enable_boundary_extension_check=False)
-    assert len(run(preds, plan, no_veto).level_detections) == 2
-    unverified = rec(intra_level__enable_boundary_extension_check=False, intra_level__enable_cluster_verification=False)
-    assert len(run(preds, plan, unverified).level_detections) == 1
-
-
-def test_geometry_and_class_resolve_independently():
-    plan = two_tiles()
-    copy_best = rec(
-        intra_level__enable_edge_fusion=False,
-        intra_level__enable_whole_geometry_preference=False,
-        # the copied tip box would fail the whole view's member check
-        intra_level__enable_cluster_verification=False,
-    )
-    (det,) = run(_tip_scenario(plan), plan, copy_best).level_detections
-    assert approx_box(det.bbox_level_xyxy, (469, 100, 480, 300))  # the 0.9 tip's box
-    assert det.class_id == 0  # whole-weighted vote still prefers the whole view
-
-
-def test_whole_geometry_preference_off_fuses_cut_members_per_side():
+def test_whole_geometry_preference_ignores_cut_tip_geometry():
     plan = two_tiles()
     preds = [pred(plan, 0, (400, 100, 480, 300), 0.6), pred(plan, 1, (469, 110, 480, 290), 0.6)]
     (pref,) = run(preds, plan).level_detections
     assert approx_box(pref.bbox_level_xyxy, (400, 100, 480, 300))
-    (mixed,) = run(preds, plan, rec(intra_level__enable_whole_geometry_preference=False)).level_detections
-    # left only from the uncut-on-left whole view; top/bottom averaged
-    assert approx_box(mixed.bbox_level_xyxy, (400, 105, 480, 295))
 
 
-def test_class_voting_and_score_aggregation_switches():
+def test_class_voting_and_score_aggregation_disabling_modes():
     plan = two_tiles()
     (voted,) = run(_tip_scenario(plan), plan).level_detections
     assert (voted.class_id, voted.score) == (0, 0.6)
     (raw,) = run(
         _tip_scenario(plan),
         plan,
-        rec(intra_level__enable_class_voting=False, intra_level__enable_score_aggregation=False),
+        rec(intra_level__class_voting_mode="max_score", intra_level__score_aggregation_mode="max"),
     ).level_detections
     assert (raw.class_id, raw.score) == (1, 0.9)
     assert raw.merged_class_ids == (1, 0)
 
 
-def test_resolution_weighting_switch():
+def test_resolution_weighting_power_zero_disables_weighting():
     plan = two_levels()
     preds = [pred(plan, 0, (100, 100, 200, 200), 0.5), pred(plan, 2, (110, 100, 210, 200), 0.5)]
     (weighted,) = run(preds, plan).final_detections
-    (flat,) = run(preds, plan, rec(cross_level__enable_resolution_weighting=False)).final_detections
+    (flat,) = run(preds, plan, rec(cross_level__resolution_weight_power=0.0)).final_detections
     assert abs(flat.bbox_fullres_xyxy[0] - 105.0) < 1e-6
     assert 100.0 < weighted.bbox_fullres_xyxy[0] < 104.5  # fine level weighs ~sqrt(2)x at power=0.5
 
@@ -578,7 +531,7 @@ def test_stable_ties_and_input_order_independence():
     assert run(shuffled, plan) == base
     # Equal scores: the lowest stable ID wins selection.
     tie = [pred(plan, 0, (100, 100, 200, 200), 0.5, 2), pred(plan, 0, (101, 100, 201, 200), 0.5, 1)]
-    copy_best = rec(intra_level__enable_edge_fusion=False, intra_level__enable_class_voting=False)
+    copy_best = rec(intra_level__edge_fusion_mode="best_single", intra_level__class_voting_mode="max_score")
     (det,) = run(tie, plan, copy_best).level_detections
     assert det.class_id == 2 and approx_box(det.bbox_level_xyxy, (100, 100, 200, 200))
 
@@ -613,53 +566,34 @@ def test_class_voting_modes():
     members = [whole_a, whole_b, cut_c]
     expected = {"whole_weighted": 0, "all_weighted": 1, "max_score": 1}
     for mode, cls in expected.items():
-        assert _resolve_class(members, IntraLevelConfig(class_voting_mode=mode), cross=False) == cls
+        assert _resolve_class(members, IntraLevelConfig(class_voting_mode=mode)) == cls
     tied = [obs(0, (0, 0, 9, 9), score=0.5, cls=3), obs(1, (0, 0, 9, 9), score=0.5, cls=1)]
-    assert _resolve_class(tied, IntraLevelConfig(), cross=False) == 1  # lowest class ID
-
-
-def test_cross_level_class_resolution_power():
-    stage = CrossLevelConfig(class_resolution_power=2.0)
-    fine = obs(0, (0, 0, 90, 90), score=0.5, cls=0, stage=stage, level=0)
-    coarse = obs(1, (0, 0, 90, 90), score=0.6, cls=1, stage=stage, level=1, scale=(2.0, 2.0))
-    assert _resolve_class([fine, coarse], stage, cross=True) == 0
-    assert _resolve_class([fine, coarse], CrossLevelConfig(), cross=True) == 1
+    assert _resolve_class(tied, IntraLevelConfig()) == 1  # lowest class ID
 
 
 def test_score_aggregation_modes():
     window = (0, 0, 100, 1000)
     whole = obs(0, (10, 10, 50, 50), score=0.5)
     cut = obs(1, (60, 10, 100, 50), score=0.9, window=window)
-    expected = {"max_whole_preferred": 0.5, "max": 0.9, "consensus_boost": 0.51}
+    expected = {"max_whole_preferred": 0.5, "max": 0.9}
     for mode, score in expected.items():
         got = _resolve_score([whole, cut], IntraLevelConfig(score_aggregation_mode=mode))
         assert abs(got - score) < 1e-12, mode
-
-
-def test_finest_whole_level_only_restricts_geometry():
-    stage = CrossLevelConfig(finest_whole_level_only=True)
-    fine = obs(0, (100, 100, 200, 200), score=0.5, stage=stage, level=0)
-    coarse = obs(1, (110, 100, 210, 200), score=0.9, stage=stage, level=1, scale=(2.0, 2.0))
-    assert approx_box(_resolve_box([fine, coarse], stage, cross=True), (100, 100, 200, 200))
 
 
 def test_algorithm_identity_constants():
     assert (ALGORITHM_NAME, ALGORITHM_VERSION) == ("covis_fusion", 2)
 
 
-@pytest.mark.parametrize("require_edge,expected", [(True, [(0,), (1,)]), (False, [(0, 1)])])
-def test_tile_boundary_cannot_supply_diagonal_outer_edge(require_edge, expected):
+def test_tile_boundary_cannot_supply_diagonal_outer_edge():
     plan = plan_frame((1024, 1024), SlicingConfig(nominal_slice_size=512))
     coarse = next(s for s in plan.slices if s.level == 1)
     predictions = [
         pred(plan, 0, (400, 470, 512, 510), cls=1),
         pred(plan, coarse.slice_id, (400, 100, 800, 535)),
     ]
-    cfg = rec(
-        cross_level__require_outer_perp_edge=require_edge,
-        cross_level__enable_unresolved_cut_removal=False,
-    )
-    assert [d.source_levels for d in run(predictions, plan, cfg).final_detections] == expected
+    cfg = rec(cross_level__enable_unresolved_cut_removal=False)
+    assert [d.source_levels for d in run(predictions, plan, cfg).final_detections] == [(0,), (1,)]
 
 
 @pytest.mark.parametrize("remove", [False, True])
@@ -678,17 +612,17 @@ def test_strict_tolerance_only_changes_results_when_removing_cuts(remove):
         assert wide == narrow
 
 
-def test_large_powers_keep_finest_eligible_weight():
-    stage = CrossLevelConfig(resolution_weight_power=2048, class_resolution_power=2048)
+def test_large_resolution_weight_power_keeps_finest_eligible_box():
+    stage = CrossLevelConfig(resolution_weight_power=2048)
     fine = obs(1, (100, 100, 200, 200), level=1, scale=(2, 2), cls=1)
     coarse = obs(2, (102, 102, 202, 202), level=2, scale=(4, 4), cls=0)
     assert _resolve_box([fine, coarse], stage, cross=True) == fine.box
-    assert _resolve_class([fine, coarse], stage, cross=True) == fine.class_id
 
 
 @pytest.mark.parametrize("right,verified", [(534, False), (560, True)])
 def test_sliver_verification_requires_extension_at_both_scales(right, verified):
-    stage = CrossLevelConfig(enable_diagonal_cut_absorption=False)
-    fine = obs(0, (490, 100, 512, 200), window=(0, 0, 512, 512), stage=stage)
-    coarse = obs(1, (400, 100, right, 200), level=1, scale=(2, 2), stage=stage)
+    stage = CrossLevelConfig()
+    # Non-diagonal narrow sliver (no outer perpendicular edge alignment; y=120..180 inside y=100..200).
+    fine = obs(0, (490, 120, 512, 180), window=(0, 0, 512, 512))
+    coarse = obs(1, (400, 100, right, 200), level=1, scale=(2, 2))
     assert _verifies(fine, coarse.box, [fine, coarse], stage, cross=True) is verified

@@ -7,7 +7,6 @@ from sati.config_schemas.recombination import (
     EdgeFusionMode,
     IntraLevelConfig,
     ScoreAggregationMode,
-    SeamToleranceConfig,
     effective_recombination_settings,
     effective_stage_settings,
 )
@@ -65,7 +64,6 @@ __all__ = [
     "EdgeFusionMode",
     "IntraLevelConfig",
     "ScoreAggregationMode",
-    "SeamToleranceConfig",
     "effective_recombination_settings",
     "effective_stage_settings",
     "DERIVED",
