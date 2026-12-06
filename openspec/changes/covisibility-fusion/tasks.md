@@ -15,7 +15,7 @@
 
 ## 3. Effective identities
 
-- [x] Implement a single configuration-based effective-settings projection with explicit consumer dependencies. Feed both scoped merge hashes (`RECOMBINATION_HASH_VERSION = "6"`), versionless command config hashing and hash inspection. Preserve full resolved configs for replay and publish exact hash sources in sidecars.
+- [x] Implement a single configuration-based effective-settings projection with explicit consumer dependencies. Feed both scoped merge hashes (`RECOMBINATION_HASH_VERSION = "7"`), versionless command config hashing and hash inspection. Preserve full resolved configs for replay and publish exact hash sources in sidecars.
 - [x] Test source and digest equality under disabled parents and disabled substeps, including multiple disabled levels. Test active shared consumers, re-enabling a rule, frame-independent identity, both bypasses, cutoff ownership, declared unhashed NMS settings and unchanged compatibility hashes. Verify pure config sources and command scoping.
 
 ## 4. Verification and documentation

@@ -207,9 +207,9 @@
       "level_stack": null
     },
     "level_recombination": {
-      "version": "6",
+      "version": "7",
       "strategy": "covis_fusion",
-      "strategy_version": 1,
+      "strategy_version": 2,
       "scope": "level_merge",
       "params": {
         "prediction": {
@@ -249,9 +249,9 @@
       }
     },
     "final_recombination": {
-      "version": "6",
+      "version": "7",
       "strategy": "covis_fusion",
-      "strategy_version": 1,
+      "strategy_version": 2,
       "scope": "final_merge",
       "params": {
         "prediction": {
@@ -339,8 +339,8 @@
     "class_mapping": "{\"classes\":[{\"index\":0,\"name\":\"ring\"},{\"index\":1,\"name\":\"spiral\"}],\"version\":\"2\"}",
     "model": "{\"model\":{\"architecture\":{\"name\":\"yolo26n\",\"source\":\"ultralytics\"},\"input_shape\":[1024,1024],\"num_classes\":3},\"version\":\"3\"}",
     "preprocessing": "{\"image_format\":\"png\",\"level_policy\":{\"downsample_factor\":2.0,\"kind\":\"auto\"},\"level_stack\":null,\"max_levels\":null,\"nominal_slice_size\":1024,\"overlap_ratio\":0.1,\"stretch_policy\":\"stretch-to-nominal-sharp-source/v2\",\"version\":\"4\"}",
-    "level_recombination": "{\"params\":{\"intra_level\":{\"class_agnostic\":true,\"class_voting_mode\":\"whole_weighted\",\"corner_min_1d_iou\":0.45,\"covis_iou_threshold\":0.5,\"cut_only_perp_mode\":\"fuse_uncut\",\"edge_fusion_mode\":\"weighted_mean\",\"enable_boundary_extension_check\":true,\"enable_class_voting\":true,\"enable_cluster_verification\":true,\"enable_edge_fusion\":true,\"enable_exclusivity_check\":true,\"enable_merge\":true,\"enable_overlap_matching\":true,\"enable_same_slice_matching\":true,\"enable_score_aggregation\":true,\"enable_sliver_rescue\":true,\"enable_transitive_stitching\":true,\"enable_whole_geometry_preference\":true,\"min_covis_dim_px\":3.0,\"perp_axis_1d_iou\":0.6,\"same_slice_iou_threshold\":0.7,\"score_aggregation_mode\":\"max_whole_preferred\",\"seam_tolerance\":{\"max_px\":32.0,\"min_px\":14.0,\"rel_box_fraction\":0.15},\"sliver_ios_threshold\":0.8,\"verify_covis_iou\":0.4},\"prediction\":{\"confidence_threshold\":0.05}},\"scope\":\"level_merge\",\"strategy\":\"covis_fusion\",\"strategy_version\":1,\"version\":\"6\"}",
-    "final_recombination": "{\"params\":{\"cross_level\":{\"class_agnostic\":true,\"class_resolution_power\":0.0,\"class_voting_mode\":\"whole_weighted\",\"corner_min_1d_iou\":0.45,\"covis_iou_threshold\":0.45,\"cut_axis_1d_iou\":0.7,\"cut_tolerance_px\":2.5,\"diagonal_ios_threshold\":0.85,\"edge_fusion_mode\":\"weighted_mean\",\"enable_boundary_extension_check\":true,\"enable_class_voting\":true,\"enable_cluster_verification\":true,\"enable_cut_bridging\":true,\"enable_diagonal_cut_absorption\":true,\"enable_edge_fusion\":true,\"enable_exclusivity_check\":true,\"enable_merge\":true,\"enable_resolution_weighting\":true,\"enable_score_aggregation\":true,\"enable_sliver_rescue\":true,\"enable_transitive_stitching\":true,\"enable_unresolved_cut_removal\":true,\"enable_whole_box_matching\":true,\"enable_whole_geometry_preference\":true,\"finest_whole_level_only\":false,\"iou_threshold\":0.45,\"min_covis_dim_px\":3.0,\"perp_axis_1d_iou\":0.6,\"require_outer_perp_edge\":true,\"resolution_weight_power\":2.0,\"score_aggregation_mode\":\"max_whole_preferred\",\"seam_tolerance\":{\"max_px\":32.0,\"min_px\":14.0,\"rel_box_fraction\":0.15},\"sliver_ios_threshold\":0.8,\"verify_covis_iou\":0.35},\"intra_level\":{\"class_agnostic\":true,\"class_voting_mode\":\"whole_weighted\",\"corner_min_1d_iou\":0.45,\"covis_iou_threshold\":0.5,\"cut_only_perp_mode\":\"fuse_uncut\",\"edge_fusion_mode\":\"weighted_mean\",\"enable_boundary_extension_check\":true,\"enable_class_voting\":true,\"enable_cluster_verification\":true,\"enable_edge_fusion\":true,\"enable_exclusivity_check\":true,\"enable_merge\":true,\"enable_overlap_matching\":true,\"enable_same_slice_matching\":true,\"enable_score_aggregation\":true,\"enable_sliver_rescue\":true,\"enable_transitive_stitching\":true,\"enable_whole_geometry_preference\":true,\"min_covis_dim_px\":3.0,\"perp_axis_1d_iou\":0.6,\"same_slice_iou_threshold\":0.7,\"score_aggregation_mode\":\"max_whole_preferred\",\"seam_tolerance\":{\"max_px\":32.0,\"min_px\":14.0,\"rel_box_fraction\":0.15},\"sliver_ios_threshold\":0.8,\"verify_covis_iou\":0.4},\"prediction\":{\"confidence_threshold\":0.05}},\"scope\":\"final_merge\",\"strategy\":\"covis_fusion\",\"strategy_version\":1,\"version\":\"6\"}"
+    "level_recombination": "{\"params\":{\"intra_level\":{\"class_agnostic\":true,\"class_voting_mode\":\"whole_weighted\",\"corner_min_1d_iou\":0.45,\"covis_iou_threshold\":0.5,\"cut_only_perp_mode\":\"fuse_uncut\",\"edge_fusion_mode\":\"weighted_mean\",\"enable_boundary_extension_check\":true,\"enable_class_voting\":true,\"enable_cluster_verification\":true,\"enable_edge_fusion\":true,\"enable_exclusivity_check\":true,\"enable_merge\":true,\"enable_overlap_matching\":true,\"enable_same_slice_matching\":true,\"enable_score_aggregation\":true,\"enable_sliver_rescue\":true,\"enable_transitive_stitching\":true,\"enable_whole_geometry_preference\":true,\"min_covis_dim_px\":3.0,\"perp_axis_1d_iou\":0.6,\"same_slice_iou_threshold\":0.7,\"score_aggregation_mode\":\"max_whole_preferred\",\"seam_tolerance\":{\"max_px\":32.0,\"min_px\":14.0,\"rel_box_fraction\":0.15},\"sliver_ios_threshold\":0.8,\"verify_covis_iou\":0.4},\"prediction\":{\"confidence_threshold\":0.05}},\"scope\":\"level_merge\",\"strategy\":\"covis_fusion\",\"strategy_version\":2,\"version\":\"7\"}",
+    "final_recombination": "{\"params\":{\"cross_level\":{\"class_agnostic\":true,\"class_resolution_power\":0.0,\"class_voting_mode\":\"whole_weighted\",\"corner_min_1d_iou\":0.45,\"covis_iou_threshold\":0.45,\"cut_axis_1d_iou\":0.7,\"cut_tolerance_px\":2.5,\"diagonal_ios_threshold\":0.85,\"edge_fusion_mode\":\"weighted_mean\",\"enable_boundary_extension_check\":true,\"enable_class_voting\":true,\"enable_cluster_verification\":true,\"enable_cut_bridging\":true,\"enable_diagonal_cut_absorption\":true,\"enable_edge_fusion\":true,\"enable_exclusivity_check\":true,\"enable_merge\":true,\"enable_resolution_weighting\":true,\"enable_score_aggregation\":true,\"enable_sliver_rescue\":true,\"enable_transitive_stitching\":true,\"enable_unresolved_cut_removal\":true,\"enable_whole_box_matching\":true,\"enable_whole_geometry_preference\":true,\"finest_whole_level_only\":false,\"iou_threshold\":0.45,\"min_covis_dim_px\":3.0,\"perp_axis_1d_iou\":0.6,\"require_outer_perp_edge\":true,\"resolution_weight_power\":2.0,\"score_aggregation_mode\":\"max_whole_preferred\",\"seam_tolerance\":{\"max_px\":32.0,\"min_px\":14.0,\"rel_box_fraction\":0.15},\"sliver_ios_threshold\":0.8,\"verify_covis_iou\":0.35},\"intra_level\":{\"class_agnostic\":true,\"class_voting_mode\":\"whole_weighted\",\"corner_min_1d_iou\":0.45,\"covis_iou_threshold\":0.5,\"cut_only_perp_mode\":\"fuse_uncut\",\"edge_fusion_mode\":\"weighted_mean\",\"enable_boundary_extension_check\":true,\"enable_class_voting\":true,\"enable_cluster_verification\":true,\"enable_edge_fusion\":true,\"enable_exclusivity_check\":true,\"enable_merge\":true,\"enable_overlap_matching\":true,\"enable_same_slice_matching\":true,\"enable_score_aggregation\":true,\"enable_sliver_rescue\":true,\"enable_transitive_stitching\":true,\"enable_whole_geometry_preference\":true,\"min_covis_dim_px\":3.0,\"perp_axis_1d_iou\":0.6,\"same_slice_iou_threshold\":0.7,\"score_aggregation_mode\":\"max_whole_preferred\",\"seam_tolerance\":{\"max_px\":32.0,\"min_px\":14.0,\"rel_box_fraction\":0.15},\"sliver_ios_threshold\":0.8,\"verify_covis_iou\":0.4},\"prediction\":{\"confidence_threshold\":0.05}},\"scope\":\"final_merge\",\"strategy\":\"covis_fusion\",\"strategy_version\":2,\"version\":\"7\"}"
   },
   "hashes": {
     "config": "sha256:91482771a185709dd2be3441d8c1408b8689f35c5243333d77a3cbca7fd60144",
@@ -350,7 +350,7 @@
     "class_mapping": "sha256:7d6609b65b4bb3342b180f7008d5c9e6c3e9aafc411ba65725c65ec668fbbd84",
     "model": "sha256:fdebd6e9a709e5a960a20ade007980fb1b7af08c68b80d146dc70772d126f80c",
     "preprocessing": "sha256:ba65e08a141229d37220519c6236f8eba3aa8e194617ec25e534f1270372e037",
-    "level_recombination": "sha256:6d5fedfe3a3aa58dd8a8ba30004ebd523e6951ee8aaeac9f02911ee3c826c8a9",
-    "final_recombination": "sha256:59d1ef9f819422691bfdca5a89de54b8f10cc0c895e1038f965cbd3d0803f7e5"
+    "level_recombination": "sha256:5ac0c4b6d388404158f33d7db9ac0e32e1a2b2106891d058b21489b46e5c9541",
+    "final_recombination": "sha256:5f7d2011e12a4ef017cf7ec40640633aa1c24ac36cff35bc4a558068e27ed329"
   }
 }

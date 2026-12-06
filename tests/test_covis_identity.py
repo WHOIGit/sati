@@ -83,7 +83,8 @@ def assert_inert(tmp_path, base_overrides, changes):
         (["recombination.intra_level.enable_sliver_rescue=false"], ["recombination.intra_level.sliver_ios_threshold=0.1", "recombination.intra_level.corner_min_1d_iou=0.9"]),
         (["recombination.cross_level.enable_cluster_verification=false"], ["recombination.cross_level.verify_covis_iou=0.9"]),
         (["recombination.cross_level.enable_edge_fusion=false"], ["recombination.cross_level.edge_fusion_mode=weighted_median", "recombination.cross_level.resolution_weight_power=0.5", "recombination.cross_level.enable_resolution_weighting=false"]),
-        (["recombination.cross_level.enable_unresolved_cut_removal=false"], ["recombination.cross_level.cut_tolerance_px=20"]),
+        (["recombination.cross_level.enable_transitive_stitching=false"], ["recombination.cross_level.enable_exclusivity_check=false"]),
+        (["recombination.intra_level.enable_transitive_stitching=false"], ["recombination.intra_level.enable_exclusivity_check=false"]),
         (["recombination.cross_level.class_voting_mode=max_score"], ["recombination.cross_level.class_resolution_power=1.5"]),
         # no matching path: only singleton processing remains
         (["recombination.intra_level.enable_same_slice_matching=false", "recombination.intra_level.enable_overlap_matching=false"], ["recombination.intra_level.verify_covis_iou=0.01", "recombination.intra_level.class_voting_mode=max_score", "recombination.intra_level.same_slice_iou_threshold=0.2"]),
@@ -101,6 +102,19 @@ def test_level_scope_ignores_cross_level_settings(tmp_path):
     assert config_hash(base, "infer") != config_hash(changed, "infer")
     assert config_hash(base, "eval") != config_hash(changed, "eval")
     assert _compat(base) == _compat(changed)
+
+
+@pytest.mark.parametrize("remove", [False, True])
+def test_strict_tolerance_identity_follows_removal(tmp_path, remove):
+    switch = f"recombination.cross_level.enable_unresolved_cut_removal={str(remove).lower()}"
+    a, b = [_cfg(tmp_path, [switch, f"recombination.cross_level.cut_tolerance_px={t}"]) for t in (1, 3)]
+    assert recombination_hash(a, "level_merge") == recombination_hash(b, "level_merge")
+    for cfg in (a, b):
+        params = recombination_hash_full_source(cfg, "final_merge")["params"]["cross_level"]
+        assert ("cut_tolerance_px" in params) == remove
+    assert (recombination_hash(a, "final_merge") != recombination_hash(b, "final_merge")) == remove
+    for command in ("infer", "eval"):
+        assert (config_hash(a, command) != config_hash(b, command)) == remove
 
 
 def test_shared_same_slice_threshold_stays_active_through_exclusivity(tmp_path):
@@ -152,7 +166,7 @@ def test_both_bypasses_still_identify_algorithm_scope_and_cutoff(tmp_path):
     assert level == {
         "version": RECOMBINATION_HASH_VERSION,
         "strategy": "covis_fusion",
-        "strategy_version": 1,
+        "strategy_version": 2,
         "scope": "level_merge",
         "params": {
             "prediction": {"confidence_threshold": 0.05},
@@ -160,7 +174,7 @@ def test_both_bypasses_still_identify_algorithm_scope_and_cutoff(tmp_path):
         },
     }
     assert final["params"]["cross_level"] == {"enable_merge": False}
-    assert RECOMBINATION_HASH_VERSION == "6"
+    assert RECOMBINATION_HASH_VERSION == "7"
 
 
 def test_cutoff_is_owned_by_prediction_and_hashed_even_when_bypassed(tmp_path):

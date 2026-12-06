@@ -1,4 +1,4 @@
-"""Two-stage covisibility fusion (``covis_fusion`` v1) — SATI's only recombination.
+"""Two-stage covisibility fusion (``covis_fusion``) — SATI's only recombination.
 
 Stage 1 (``intra_level``) stitches confidence-filtered slice predictions within
 one level, in level pixels. Stage 2 (``cross_level``) fuses the resulting level
@@ -28,7 +28,7 @@ from sati.config_schemas import CrossLevelConfig, IntraLevelConfig, Recombinatio
 from sati.tiling import Box, FramePlan, SliceSpec, box_area, box_iou
 
 ALGORITHM_NAME = "covis_fusion"
-ALGORITHM_VERSION = 1
+ALGORITHM_VERSION = 2
 
 # Side order everywhere: left, top, right, bottom.
 LEFT, TOP, RIGHT, BOTTOM = 0, 1, 2, 3
@@ -82,9 +82,6 @@ class FinalDetection:
     merged_class_ids: tuple[int, ...]
     source_slice_ids: tuple[int, ...] = ()
     member_ids: tuple[int, ...] = ()
-    # Strict unresolved tile cut on some side (cross-level tolerance); ``None`` when
-    # the cross-level stage is bypassed and never classified it.
-    cut: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -170,7 +167,6 @@ class _Obs:
     interior: tuple[bool, bool, bool, bool]  # window side is not a frame border
     seam_tol: tuple[float, float]  # stage-space adaptive tolerance (x, y)
     seam_cut: tuple[bool, bool, bool, bool]
-    strict_tol: tuple[float, float]  # stage-space strict tolerance (x, y)
 
     @property
     def whole(self) -> bool:
@@ -217,8 +213,6 @@ def _make_obs(
         window[3] < height - eps_y,
     )
     tol = _seam_tolerance(box, scale, stage)
-    cut_px = getattr(stage, "cut_tolerance_px", 0.0)
-    strict = (cut_px * scale[0], cut_px * scale[1])
     seam_cut = tuple(
         interior[side] and _gap_to_border(box, window, side) <= tol[_AXIS_OF_SIDE[side]]
         for side in SIDES
@@ -238,7 +232,6 @@ def _make_obs(
         interior=interior,
         seam_tol=tol,
         seam_cut=seam_cut,  # type: ignore[arg-type]
-        strict_tol=strict,
     )
 
 
@@ -333,8 +326,8 @@ def _diagonal_score(fine: _Obs, coarse: _Obs, stage: CrossLevelConfig) -> float 
             perp = 1 - axis
             tol = fine.seam_tol[perp]
             if (
-                abs(fine.box[perp] - clipped[perp]) <= tol
-                or abs(fine.box[perp + 2] - clipped[perp + 2]) <= tol
+                abs(fine.box[perp] - coarse.box[perp]) <= tol
+                or abs(fine.box[perp + 2] - coarse.box[perp + 2]) <= tol
             ):
                 aligned = True
         if not aligned:
@@ -417,7 +410,8 @@ def _sweep(indices: list[int], boxes: Sequence[Box], out: set[tuple[int, int]], 
     order = sorted(indices, key=lambda k: (boxes[k][0], k))
     for p, i in enumerate(order):
         a = boxes[i]
-        for j in order[p + 1 :]:
+        for next_pos in range(p + 1, len(order)):
+            j = order[next_pos]
             b = boxes[j]
             if b[0] >= a[2]:
                 break
@@ -447,7 +441,8 @@ def _candidate_pairs(obs: Sequence[_Obs], *, cross: bool, exhaustive: bool) -> l
     slice_order = sorted(windows, key=lambda s: (windows[s][0], s))
     for p, sa in enumerate(slice_order):
         wa = windows[sa]
-        for sb in slice_order[p + 1 :]:
+        for next_pos in range(p + 1, len(slice_order)):
+            sb = slice_order[next_pos]
             wb = windows[sb]
             if wb[0] >= wa[2]:
                 break
@@ -524,9 +519,10 @@ def _resolve_box(members: Sequence[_Obs], stage, *, cross: bool) -> Box:
         if axis in envelope_axes or not eligible:
             coords.append(outer(m.box[side] for m in pool))
             continue
+        finest_scale = min(m.scale[axis] for m in eligible) if weighting else 1.0
         weights = [
             max(_MIN_WEIGHT, m.score)
-            * ((1.0 / m.scale[axis]) ** stage.resolution_weight_power if weighting else 1.0)
+            * ((finest_scale / m.scale[axis]) ** stage.resolution_weight_power if weighting else 1.0)
             for m in eligible
         ]
         coords.append(
@@ -551,9 +547,17 @@ def _resolve_class(members: Sequence[_Obs], stage, *, cross: bool) -> int:
     whole = [m for m in members if m.whole]
     pool = whole if (stage.class_voting_mode == "whole_weighted" and whole) else list(members)
     totals: dict[int, float] = {}
-    for m in pool:
-        factor = m.resolution**stage.class_resolution_power if cross else 1.0
-        totals[m.class_id] = totals.get(m.class_id, 0.0) + m.score * factor
+    if cross and stage.class_resolution_power:
+        voters = [m for m in pool if m.score > 0]
+        if not voters:
+            return min(m.class_id for m in pool)
+        finest = max(m.resolution for m in voters)
+        for m in voters:
+            weight = (m.resolution / finest) ** stage.class_resolution_power
+            totals[m.class_id] = totals.get(m.class_id, 0.0) + m.score * weight
+    else:
+        for m in pool:
+            totals[m.class_id] = totals.get(m.class_id, 0.0) + m.score
     return min(totals, key=lambda c: (-totals[c], c))
 
 
@@ -567,22 +571,34 @@ def _resolve_score(members: Sequence[_Obs], stage) -> float:
     return peak
 
 
-def _strict_cut(box: Box, members: Sequence[_Obs], domain: tuple[float, float]) -> bool:
-    """Whether a resolved box remains on an unseen interior border on some side."""
-    width, height = domain
-    min_tx = min(m.strict_tol[0] for m in members)
-    min_ty = min(m.strict_tol[1] for m in members)
-    cleared = (
-        box[0] <= min_tx
-        or any(not m.interior[LEFT] or m.window[0] < box[0] - m.strict_tol[0] for m in members),
-        box[1] <= min_ty
-        or any(not m.interior[TOP] or m.window[1] < box[1] - m.strict_tol[1] for m in members),
-        box[2] >= width - min_tx
-        or any(not m.interior[RIGHT] or m.window[2] > box[2] + m.strict_tol[0] for m in members),
-        box[3] >= height - min_ty
-        or any(not m.interior[BOTTOM] or m.window[3] > box[3] + m.strict_tol[1] for m in members),
+def _resolve_cluster(members: Sequence[_Obs], stage, *, cross: bool) -> tuple[Box, int, float]:
+    if len(members) == 1:
+        member = members[0]
+        return member.box, member.class_id, member.score
+    return (
+        _resolve_box(members, stage, cross=cross),
+        _resolve_class(members, stage, cross=cross),
+        _resolve_score(members, stage),
     )
-    return not all(cleared)
+
+
+def _strict_cut(
+    box: Box, members: Sequence[_Obs], domain: tuple[float, float], tolerance_px: float
+) -> bool:
+    """A side is unresolved if it lies on an interior border unseen beyond by any member."""
+    frame = (0.0, 0.0, *domain)
+    for side in SIDES:
+        axis = _AXIS_OF_SIDE[side]
+        frame_tolerance = tolerance_px * min(m.scale[axis] for m in members)
+        if _gap_to_border(box, frame, side) <= frame_tolerance:
+            continue
+        if all(
+            m.interior[side]
+            and _gap_to_border(box, m.window, side) <= tolerance_px * m.scale[axis]
+            for m in members
+        ):
+            return True
+    return False
 
 
 def _merged_classes(class_id: int, members: Sequence[_Obs]) -> tuple[int, ...]:
@@ -603,17 +619,21 @@ def _verifies(member: _Obs, box: Box, members: Sequence[_Obs], stage, *, cross: 
     if not on_rescue_path:
         return False
     if stage.enable_sliver_rescue and clipped is not None:
-        axes: set[int] = set()
-        for side in SIDES:
-            if not member.interior[side]:
+        for other in members:
+            same_view = member.level == other.level if cross else member.slice_id == other.slice_id
+            if same_view or not _positive_overlap(member.box, other.box):
                 continue
-            axis = _AXIS_OF_SIDE[side]
-            if _extends_beyond(box, member.window, side, member.seam_tol[axis]) and (
-                _gap_to_border(member.box, member.window, side) <= member.seam_tol[axis]
-            ):
-                axes.add(axis)
-        if _sliver_score(member.box, clipped, axes, stage) is not None:
-            return True
+            extension = _extension(member, other, stage.enable_boundary_extension_check)
+            if extension.vetoed:
+                continue
+            axes = set()
+            for local, _, side in extension.verified:
+                axis = _AXIS_OF_SIDE[side]
+                margin = max(member.seam_tol[axis], other.seam_tol[axis])
+                if local is member and _extends_beyond(box, member.window, side, margin):
+                    axes.add(axis)
+            if _sliver_score(member.box, clipped, axes, stage) is not None:
+                return True
     if cross and stage.enable_diagonal_cut_absorption:
         return any(
             other is not member and _diagonal_score(member, other, stage) is not None
@@ -634,6 +654,8 @@ def _conflict(left: Sequence[_Obs], right: Sequence[_Obs], stage, *, cross: bool
 
 
 def _cluster(obs: list[_Obs], stage, *, cross: bool, exhaustive: bool) -> list[list[_Obs]]:
+    if not stage.enable_merge:
+        return [[o] for o in obs]
     rule = _cross_edge if cross else _intra_edge
     edges: list[tuple[float, float, int, int, int, int]] = []
     for i, j in _candidate_pairs(obs, cross=cross, exhaustive=exhaustive):
@@ -653,6 +675,7 @@ def _cluster(obs: list[_Obs], stage, *, cross: bool, exhaustive: bool) -> list[l
             x = root[x]
         return x
 
+    check_exclusivity = stage.enable_transitive_stitching and stage.enable_exclusivity_check
     for *_, i, j in edges:
         ri, rj = find(i), find(j)
         if ri == rj:
@@ -661,7 +684,7 @@ def _cluster(obs: list[_Obs], stage, *, cross: bool, exhaustive: bool) -> list[l
         if not stage.enable_transitive_stitching and (len(gi) > 1 or len(gj) > 1):
             continue
         left, right = [obs[k] for k in gi], [obs[k] for k in gj]
-        if stage.enable_exclusivity_check and _conflict(left, right, stage, cross=cross):
+        if check_exclusivity and _conflict(left, right, stage, cross=cross):
             continue
         union = left + right
         if stage.enable_cluster_verification:
@@ -730,18 +753,8 @@ def merge_within_level(
                 )
             )
         obs.sort(key=lambda o: o.oid)
-        if stage.enable_merge:
-            clusters = _cluster(obs, stage, cross=False, exhaustive=exhaustive)
-        else:
-            clusters = [[o] for o in obs]
-        for members in clusters:
-            if stage.enable_merge:
-                box = _resolve_box(members, stage, cross=False)
-                class_id = _resolve_class(members, stage, cross=False)
-                score = _resolve_score(members, stage)
-            else:
-                (only,) = members
-                box, class_id, score = only.box, only.class_id, only.score
+        for members in _cluster(obs, stage, cross=False, exhaustive=exhaustive):
+            box, class_id, score = _resolve_cluster(members, stage, cross=False)
             out.append(
                 LevelDetection(
                     level=level.index,
@@ -802,24 +815,14 @@ def merge_cross_level(
             )
         )
     obs.sort(key=lambda o: o.oid)
-    if stage.enable_merge:
-        clusters = _cluster(obs, stage, cross=True, exhaustive=exhaustive)
-    else:
-        clusters = [[o] for o in obs]
     finals: list[FinalDetection] = []
     removed = 0
-    for members in clusters:
-        if stage.enable_merge:
-            box = _resolve_box(members, stage, cross=True)
-            class_id = _resolve_class(members, stage, cross=True)
-            score = _resolve_score(members, stage)
-            cut: bool | None = _strict_cut(box, members, domain)
-            if stage.enable_unresolved_cut_removal and cut:
-                removed += 1
-                continue
-        else:
-            (only,) = members
-            box, class_id, score, cut = only.box, only.class_id, only.score, None
+    remove_cuts = stage.enable_merge and stage.enable_unresolved_cut_removal
+    for members in _cluster(obs, stage, cross=True, exhaustive=exhaustive):
+        box, class_id, score = _resolve_cluster(members, stage, cross=True)
+        if remove_cuts and _strict_cut(box, members, domain, stage.cut_tolerance_px):
+            removed += 1
+            continue
         finals.append(
             FinalDetection(
                 bbox_fullres_xyxy=box,
@@ -829,7 +832,6 @@ def merge_cross_level(
                 merged_class_ids=_merged_classes(class_id, members),
                 source_slice_ids=tuple(sorted({s for m in members for s in m.slice_ids})),
                 member_ids=tuple(sorted(i for m in members for i in m.member_ids)),
-                cut=cut,
             )
         )
     return tuple(finals), removed

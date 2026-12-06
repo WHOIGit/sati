@@ -1,4 +1,4 @@
-# covis_fusion v1 (the only recombination algorithm; its name is provenance).
+# covis_fusion v2 (the only recombination algorithm; its name is provenance).
 # Each stage reads only its own block. Every enable_* switch defaults to true;
 # disabling a parent makes its descendants inert (and absent from hashes).
 # The input confidence cutoff lives at prediction.confidence_threshold.

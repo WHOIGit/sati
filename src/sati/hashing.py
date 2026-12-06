@@ -47,8 +47,7 @@ TARGET_SCHEMA_HASH_VERSION = "2"
 CLASS_MAPPING_HASH_VERSION = "2"
 MODEL_CONFIG_HASH_VERSION = "3"
 PREPROCESSING_HASH_VERSION = "4"
-# "6": covis_fusion v1 — input cutoff plus effective stage settings by row scope.
-RECOMBINATION_HASH_VERSION = "6"
+RECOMBINATION_HASH_VERSION = "7"
 CHECKPOINT_HASH_VERSION = "1"
 MODEL_HASH_VERSION = "2"
 STRETCH_POLICY = "stretch-to-nominal-sharp-source/v2"
@@ -115,21 +114,7 @@ def prepared_dataset_id(prepared_digest: str) -> str:
     return deterministic_id("prepared_dataset_hash", prepared_digest)
 
 
-# NOTE: `rendering` is intentionally absent from every entry below AND marked
-# `DIRECTIVE` on `RootConfig`: rendering is downstream observation and cannot
-# change detections, metrics, or result rows. Guarded by test.
-#
-# NOTE: only `prediction.confidence_threshold` enters (infer/eval). Backend NMS
-# (`prediction.iou`, `prediction.agnostic_nms`) is marked `DIRECTIVE` and is
-# declared unhashed; values remain recorded in `config/resolved.yaml`. Guarded
-# by test.
-#
-# NOTE: `recombination` is never projected verbatim: `config_hash_source`
-# substitutes the effective-settings projection shared with `recombination_hash`
-# and hash inspection, so an inert descendant cannot move identity.
-#
-# NOTE: `experiment` is omitted here (and `experiment.name` is `DIRECTIVE`),
-# and `training.device` is `DIRECTIVE`, so neither enters `config_hash`.
+# Infer/eval include only the detector cutoff and the effective fusion settings.
 ACTIVE_BLOCKS: dict[CommandName, tuple[str, ...]] = {
     "prepare": ("task", "runtime", "data", "slicing"),
     "convert": ("task", "runtime", "data"),

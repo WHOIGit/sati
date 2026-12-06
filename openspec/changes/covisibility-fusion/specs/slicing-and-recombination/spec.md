@@ -100,6 +100,14 @@ Intra-level pairs SHALL match by same-slice IoU or viewport-clipped IoU with min
 - **WHEN** a fine seam-cut tip satisfies the diagonal IoS and outer-edge tests but spans less than the required fraction by cut-axis 1D IoU
 - **THEN** the diagonal exception cannot supply an edge.
 
+#### Scenario: Clipping creates an apparent outer edge
+- **WHEN** a fine observation aligns only with the tile boundary introduced by clipping the coarse box
+- **THEN** the outer-edge guard rejects diagonal absorption. IoS and cut-axis IoU still use the clipped coarse box.
+
+#### Scenario: Verifying slivers observed at different scales
+- **WHEN** a provisional cluster needs sliver rescue to retain a member
+- **THEN** a contributing observation must verify that seam, and the proposed geometry must extend beyond it by more than both observations' seam tolerances.
+
 ### Requirement: Stage-local geometry, class and score resolution
 Each stage SHALL resolve geometry, class and confidence independently using its own config. Seam cuts SHALL govern whole-preferred geometry, voting and scoring. Strict interior cuts SHALL govern final removal. The level-to-full-resolution lift SHALL use realized per-axis scale. Cross-level voting SHALL count each level detection once with its resolved class and score. Final provenance SHALL retain all contributing slice classes.
 
@@ -109,4 +117,4 @@ Each stage SHALL resolve geometry, class and confidence independently using its 
 
 #### Scenario: Stage-local cut tolerance
 - **WHEN** the cross-level tolerance changes
-- **THEN** Stage 2 recomputes its cut flags from observation geometry and windows, and the emitted level rows stay identical.
+- **THEN** enabled final removal uses the new tolerance against contributor windows and reports the number removed. With removal disabled the complete result stays identical.

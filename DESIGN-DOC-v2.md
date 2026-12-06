@@ -269,9 +269,8 @@ scale_multiplier = sqrt(box_area_in_slice_pixels) / sqrt(slice_area_pixels)
 edge_multiplier  = (1 - edge_favorability_penalty) ** near_edge_count
 ```
 
-- `edge_favorability_penalty = 0.0` disables edge weighting (and with
-  `scale_multiplier` forced to `1`, Stage 2 degrades exactly to v1's confidence NMS — the
-  current `covis_fusion` cross-level resolution stays the default).
+- With `edge_favorability_penalty = 0.0` and `scale_multiplier = 1`, favorability ranks
+  candidates by confidence alone. The default cross-level policy remains covisibility fusion.
 - `edge_proximity` units: `0.0` = touching only; `(0,1)` = fraction of the relevant slice
   dimension; `≥ 1.0` = pixels. Multiple near edges compound multiplicatively.
 

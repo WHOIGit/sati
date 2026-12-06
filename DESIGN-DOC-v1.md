@@ -317,7 +317,7 @@ includes.
 | `model_config_hash` | buildable architecture/input/output shape; no initialization weights |
 | `checkpoint_hash` | canonical `.pt` bytes after embedding the inference contract |
 | `model_hash` | versioned exported model content (file or directory tree) |
-| `recombination_hash` | source version `6`: algorithm `covis_fusion`, strategy version `1`, row scope, `prediction.confidence_threshold`, and the **effective** stage settings (§6.2): `intra_level` on `level_merge`; `intra_level` **+** `cross_level` on `final_merge`. Both scopes' sources are stored in the `_metadata.json` sidecar so a row's value is independently verifiable. |
+| `recombination_hash` | source version `7`: algorithm `covis_fusion`, strategy version `2`, row scope, `prediction.confidence_threshold`, and the **effective** stage settings (§6.2): `intra_level` on `level_merge`; `intra_level` **+** `cross_level` on `final_merge`. Both scopes' sources are stored in the `_metadata.json` sidecar so a row's value is independently verifiable. |
 
 **`rendering` is also outside this family, for the opposite reason.** It contributes to no
 hash because it *cannot* change a detection, a metric, or a result row — rendering is
@@ -503,7 +503,7 @@ inverse), clip to the slice, then:
 
 Both exclusions are recorded per row in `slice_annotations.parquet` (§4.4), never silently.
 
-### 6.2 Recombination — two-stage covisibility fusion (`covis_fusion` v1)
+### 6.2 Recombination — two-stage covisibility fusion (`covis_fusion` v2)
 
 `sati.recombination` implements one versioned algorithm. Its name is provenance
 (`merge_strategy_name`, `recombination_hash`), not a selector. Each stage reads only its own
@@ -522,12 +522,11 @@ frame border is never a cut. An interior side is **seam-cut** within
 `clamp(seam_tolerance.rel_box_fraction × box_dimension, min_px, max_px)` (perpendicular box
 dimension, native level px; defaults 0.15, 14, 32) and **strict-cut** within
 `cross_level.cut_tolerance_px` (2.5). Seam flags drive matching, exclusivity, per-side edge
-eligibility and every whole preference; strict flags drive only unresolved-cut reporting and
-final removal. A level detection carries its resolved box, one class, one score, all
+eligibility and every whole preference. Strict-cut classification runs only for enabled final removal. A level detection carries its resolved box, one class, one score, all
 contributing classes, and the enclosing rectangle of its contributing windows — for an
 L-shaped tile group this includes the missing corner, the chosen approximation for
 cross-level clipping. Stage 2 lifts boxes and viewports by the realized per-axis scale and
-recomputes seam/strict flags with **its own** tolerances at each observation's native level.
+uses **its own** tolerances at each observation's native level.
 
 **Matching.** Every rule requires positive box intersection and uses inclusive thresholds;
 `class_agnostic: false` admits edges only between equal (resolved) classes.
@@ -550,7 +549,7 @@ recomputes seam/strict flags with **its own** tolerances at each observation's n
   verified extension beyond a finer cut member's border; compare the fine box with the
   coarse box clipped to the fine viewport: IoS ≥ `diagonal_ios_threshold` (0.85), cut-axis
   1D IoU ≥ `cut_axis_1d_iou` (0.70) and, with `require_outer_perp_edge`, one perpendicular
-  outer edge aligned within the fine member's seam tolerance.
+  outer edge of the original coarse box aligned within the fine member's seam tolerance.
 
 Edge score is the maximum over passing rules (plain/clipped IoU; sliver: mean of clipped
 IoU and tested axis IoU; diagonal: mean of IoS and cut-axis IoU). Stable member IDs are
@@ -566,8 +565,8 @@ quadratic.
 holding two same-slice boxes below the same-slice threshold (Stage 1) or two whole
 detections from one level (Stage 2). Verification resolves the proposed geometry, clips it
 to each member's viewport and requires IoU ≥ `verify_covis_iou` (0.40 intra, 0.35 cross);
-an enabled rescue on its parent matching path may satisfy it with the same seam tests, the
-diagonal exception only with a qualifying coarser whole member in the candidate.
+a sliver needs a contributing view that verifies its seam and a proposed box extending beyond
+it by more than both tolerances. The diagonal exception needs a qualifying coarser whole member.
 
 **Resolution (per stage, independent).**
 
@@ -589,9 +588,9 @@ diagonal exception only with a qualifying coarser whole member in the candidate.
   `min(1, m + 0.02 × (n − 1) × (1 − m))`; disabled aggregation takes the maximum input score.
 - `merged_class_ids`: the resolved class first, then every other contributing slice class
   ascending — for voting, fallback selection and bypasses alike.
-- Stage 2 recomputes unresolved sides against contributor viewports (a frame edge, or any
-  viewport extending past the side by more than that contributor's strict tolerance, clears
-  it) and, with `enable_unresolved_cut_removal`, drops strict-cut finals.
+- With final removal enabled, Stage 2 checks unresolved sides against contributor viewports.
+  A frame edge or a viewport extending past the side by more than its strict tolerance clears
+  that side. Stage 2 counts discarded detections in `cut_removed`.
 
 **Switches.** Every stage exposes `enable_merge`, `enable_boundary_extension_check`,
 `enable_sliver_rescue`, `enable_transitive_stitching`, `enable_exclusivity_check`,

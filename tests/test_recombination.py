@@ -26,6 +26,7 @@ from sati.recombination import (
     _resolve_box,
     _resolve_class,
     _resolve_score,
+    _verifies,
     recombine_frame,
 )
 from sati.tiling import plan_frame
@@ -146,7 +147,7 @@ def test_three_tile_spine_stitches_into_one_uncut_detection():
     assert level.source_slice_ids == (0, 1, 2)
     assert level.viewport_level_xyxy == (0.0, 0.0, 1400.0, 512.0)
     (final,) = result.final_detections
-    assert final.cut is False and final.source_slice_ids == (0, 1, 2)
+    assert final.source_slice_ids == (0, 1, 2)
 
 
 def test_seam_narrower_than_min_covis_dim_cannot_supply_an_edge():
@@ -216,7 +217,7 @@ def test_pulled_back_misclassified_tip_defers_to_the_whole_view():
     # strict-cut final removal.
     alone = run(_tip_scenario(plan), plan, rec(intra_level__enable_overlap_matching=False))
     assert len(alone.final_detections) == 2
-    assert all(f.cut is False for f in alone.final_detections)
+    assert alone.cut_removed == 0
 
 
 def test_singleton_passthrough_carries_provenance():
@@ -256,7 +257,7 @@ def test_coarse_whole_bridges_two_fine_cuts():
     (final,) = result.final_detections
     assert final.source_levels == (0, 1) and final.source_slice_ids == (0, 1, 2)
     assert approx_box(final.bbox_fullres_xyxy, (300, 100, 700, 300), tol=1e-3)
-    assert final.cut is False
+    assert result.cut_removed == 0
     off = run(_bridge(plan), plan, rec(intra_level__enable_overlap_matching=False, cross_level__enable_cut_bridging=False))
     assert len(off.final_detections) == 1  # the coarse whole alone; both strict-cut fragments removed
     assert off.cut_removed == 2
@@ -339,7 +340,6 @@ def test_lift_uses_realized_per_axis_scale():
     off = rec(intra_level__enable_merge=False, cross_level__enable_merge=False)
     (final,) = run([pred(plan, 2, (100, 50, 300, 250))], plan, off).final_detections
     assert approx_box(final.bbox_fullres_xyxy, (100, 50, 300, 250))
-    assert final.cut is None
 
 
 def test_strict_cut_finals_are_removed_unless_disabled():
@@ -347,7 +347,7 @@ def test_strict_cut_finals_are_removed_unless_disabled():
     cut_only = [pred(plan, 0, (480, 100, 512, 200))]  # ends on tile 0's interior border
     assert run(cut_only, plan).final_detections == ()
     kept = run(cut_only, plan, rec(cross_level__enable_unresolved_cut_removal=False)).final_detections
-    assert [f.cut for f in kept] == [True]
+    assert [f.source_slice_ids for f in kept] == [(0,)]
 
 
 # --------------------------------------------------------------------------- #
@@ -442,7 +442,6 @@ def test_all_four_stage_enable_combinations(intra_on, cross_on):
         assert len(levels) < len(accepted)
     if not cross_on:
         assert len(finals) == len(levels) and result.cut_removed == 0
-        assert all(f.cut is None for f in finals)
         assert [f.member_ids for f in finals] == sorted((d.member_ids for d in levels), key=min)
     # Provenance is complete either way: every final member is an accepted prediction.
     ids = {i for f in finals for i in f.member_ids}
@@ -645,4 +644,51 @@ def test_finest_whole_level_only_restricts_geometry():
 
 
 def test_algorithm_identity_constants():
-    assert (ALGORITHM_NAME, ALGORITHM_VERSION) == ("covis_fusion", 1)
+    assert (ALGORITHM_NAME, ALGORITHM_VERSION) == ("covis_fusion", 2)
+
+
+@pytest.mark.parametrize("require_edge,expected", [(True, [(0,), (1,)]), (False, [(0, 1)])])
+def test_tile_boundary_cannot_supply_diagonal_outer_edge(require_edge, expected):
+    plan = plan_frame((1024, 1024), SlicingConfig(nominal_slice_size=512))
+    coarse = next(s for s in plan.slices if s.level == 1)
+    predictions = [
+        pred(plan, 0, (400, 470, 512, 510), cls=1),
+        pred(plan, coarse.slice_id, (400, 100, 800, 535)),
+    ]
+    cfg = rec(
+        cross_level__require_outer_perp_edge=require_edge,
+        cross_level__enable_unresolved_cut_removal=False,
+    )
+    assert [d.source_levels for d in run(predictions, plan, cfg).final_detections] == expected
+
+
+@pytest.mark.parametrize("remove", [False, True])
+def test_strict_tolerance_only_changes_results_when_removing_cuts(remove):
+    plan = two_tiles()
+    predictions = [pred(plan, 0, (400, 100, 510, 300))]  # 2 px from the interior border
+    narrow, wide = [
+        run(predictions, plan, rec(cross_level__cut_tolerance_px=t,
+                                   cross_level__enable_unresolved_cut_removal=remove))
+        for t in (1, 3)
+    ]
+    assert len(narrow.final_detections) == 1 and narrow.cut_removed == 0
+    if remove:
+        assert wide.final_detections == () and wide.cut_removed == 1
+    else:
+        assert wide == narrow
+
+
+def test_large_powers_keep_finest_eligible_weight():
+    stage = CrossLevelConfig(resolution_weight_power=2048, class_resolution_power=2048)
+    fine = obs(1, (100, 100, 200, 200), level=1, scale=(2, 2), cls=1)
+    coarse = obs(2, (102, 102, 202, 202), level=2, scale=(4, 4), cls=0)
+    assert _resolve_box([fine, coarse], stage, cross=True) == fine.box
+    assert _resolve_class([fine, coarse], stage, cross=True) == fine.class_id
+
+
+@pytest.mark.parametrize("right,verified", [(534, False), (560, True)])
+def test_sliver_verification_requires_extension_at_both_scales(right, verified):
+    stage = CrossLevelConfig(enable_diagonal_cut_absorption=False)
+    fine = obs(0, (490, 100, 512, 200), window=(0, 0, 512, 512), stage=stage)
+    coarse = obs(1, (400, 100, right, 200), level=1, scale=(2, 2), stage=stage)
+    assert _verifies(fine, coarse.box, [fine, coarse], stage, cross=True) is verified

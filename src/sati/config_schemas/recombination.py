@@ -1,18 +1,4 @@
-"""Strict ``covis_fusion`` recombination schemas and their effective-settings projection.
-
-Two independent stages: ``intra_level`` stitches slice predictions within one
-level, ``cross_level`` fuses level detections across levels. Every matching,
-verification and resolution step has its own ``enable_*`` switch (all default
-``True``); numeric settings are authored per stage even where both stages use
-the same field name.
-
-:func:`effective_stage_settings` is the **single** configuration-based projection
-of which settings can influence output. Schema validation (cross-field relations
-apply only to active consumers), both scoped ``recombination_hash`` sources,
-infer/eval ``config_hash`` and hash inspection all read it, so activity can never
-disagree between validation and identity. It depends only on configuration,
-never on frame contents.
-"""
+"""Stage-local covisibility fusion settings and their projection for validation and hashing."""
 
 from __future__ import annotations
 
@@ -137,7 +123,7 @@ class CrossLevelConfig(_StageCommon):
 
 
 class RecombinationConfig(StrictModel):
-    """``covis_fusion`` v1: two strict, independently switchable stages.
+    """``covis_fusion``: two strict, independently switchable stages.
 
     The algorithm name is provenance, not a selector. The input confidence cutoff
     lives at ``prediction.confidence_threshold`` and applies before either stage.
@@ -167,7 +153,8 @@ def _uses_whole_flags(stage: _StageCommon) -> bool:
 
 def _resolution_settings(stage: _StageCommon, out: dict[str, Any]) -> None:
     out["enable_transitive_stitching"] = stage.enable_transitive_stitching
-    out["enable_exclusivity_check"] = stage.enable_exclusivity_check
+    if stage.enable_transitive_stitching:
+        out["enable_exclusivity_check"] = stage.enable_exclusivity_check
     out["enable_cluster_verification"] = stage.enable_cluster_verification
     if stage.enable_cluster_verification:
         out["verify_covis_iou"] = stage.verify_covis_iou
@@ -211,7 +198,8 @@ def _effective_intra(stage: IntraLevelConfig) -> dict[str, Any]:
     _resolution_settings(stage, out)
     if stage.enable_edge_fusion:
         out["cut_only_perp_mode"] = stage.cut_only_perp_mode
-    if overlap or _uses_whole_flags(stage):
+    match_uses_seam = overlap and (stage.enable_boundary_extension_check or stage.enable_sliver_rescue)
+    if match_uses_seam or _uses_whole_flags(stage):
         out["seam_tolerance"] = stage.seam_tolerance.model_dump(mode="json")
     return out
 
