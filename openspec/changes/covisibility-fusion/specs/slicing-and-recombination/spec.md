@@ -1,154 +1,112 @@
 ## MODIFIED Requirements
 
+### Requirement: Class-agnostic matching by default
+Each stage SHALL default to `class_agnostic=true`. A class-aware stage SHALL admit edges only between members with equal input classes. Stage 2 SHALL use the resolved class of each level detection.
+
+#### Scenario: Class-aware ablation
+- **WHEN** only the cross-level stage enables class-aware matching
+- **THEN** intra-level clusters and their classes stay fixed and two differently classified level detections cannot match.
+
+#### Scenario: Duplicate with disagreeing class
+- **WHEN** a class-agnostic stage merges observations with different classes
+- **THEN** one detection survives with the class resolved by that stage's voting policy.
+
+## REMOVED Requirements
+
 ### Requirement: Two-stage recombination strategies
-The system SHALL confidence-filter detections, combine detections within each
-level into level detections, and then map level detections to full resolution
-and combine across levels into full-frame full-resolution detections. The
-recombination configuration SHALL be a strict discriminated union keyed on
-`method`, supporting `covis` (covisibility-fusion, the default) alongside the
-legacy greedy strategies `nms` and `greedy_nmm`.
+**Reason**: The selectable greedy strategies are replaced by a single covisibility fusion algorithm.
+**Migration**: Configure the two stages under recombination.intra_level and recombination.cross_level.
 
-#### Scenario: Default suppression mode
-- **WHEN** `method: nms` (legacy suppression mode) is configured without
-  `prefer_whole_boxes`
-- **THEN** each surviving detection's box is exactly one input box
+### Requirement: Bounded merge growth
+**Reason**: Geometry is resolved per edge or from a selected observation.
+**Migration**: Remove the legacy growth bound from authored configs.
 
-#### Scenario: Default covisibility-fusion mode
-- **WHEN** no recombination method is configured
-- **THEN** the resolved method is `covis` with its documented `within_level`
-  and `cross_level` defaults
+### Requirement: Configurable match metric
+**Reason**: Each matching rule defines its own metric and inclusive threshold.
+**Migration**: Configure thresholds on the active stage.
 
-#### Scenario: Fragment outranks whole detection
-- **WHEN** a slice-clipped fragment and the whole detection of the same object
-  match, and the fragment carries the higher score
-- **THEN** under `greedy_nmm` (within its growth bound) or `covis`, the
-  resulting box covers the whole object regardless of which member scored higher
+### Requirement: Whole boxes outrank tile-cut boxes
+**Reason**: Stage-local geometry preference, voting and scoring resolve these choices independently.
+**Migration**: Remove the flat whole-box promotion flag.
 
-#### Scenario: Final detection
-- **WHEN** a detection survives cross-level recombination
-- **THEN** its final box is in full-frame full-resolution coordinates and
-  records its contributing source levels
+### Requirement: Optional removal of tile-cut final boxes
+**Reason**: Final removal uses the cross-level strict cut mask.
+**Migration**: Use `cross_level.enable_unresolved_cut_removal`.
 
 ## ADDED Requirements
 
-### Requirement: Covisibility-fusion within-level matching and stitching
-Under `method: covis`, Stage 1 SHALL track per-side interior border cuts at
-strict (`cut_tolerance_px`) and adaptive (`seam_tolerance`) tolerances.
-Overlapping-slice pairs SHALL match via Co-Visible IoU inside `V = W_a ∩ W_b`
-with boundary-extension consistency (plus optional pullback `sliver_rescue`),
-and same-slice pairs via plain IoU. Edges SHALL merge deterministically via
-constrained graph stitching enforcing same-slice exclusivity and
-`within_level.slice_verify_covis_iou`.
+### Requirement: Two-stage covisibility fusion
+SATI SHALL use only `covis_fusion`. Its strict recombination config SHALL contain only `intra_level` and `cross_level`, both enabled by default. Each stage SHALL read only its own settings and input observations. Bypass SHALL preserve one output per accepted input, transform coordinates, retain provenance and skip all child operations. The prediction confidence cutoff SHALL apply before either stage.
 
-#### Scenario: Multi-tile object stitches across three slices
-- **WHEN** a long thin object spans three adjacent tiles at one level (cut in
-  every tile) with positive overlap between consecutive tiles
-- **THEN** Stage 1 links the consecutive seam pairs into one cluster and
-  reconstructs the full object spanning all three tiles with cut status cleared
-  on all four sides
+#### Scenario: Bypass both stages
+- **WHEN** both stages set `enable_merge=false`
+- **THEN** each accepted slice prediction produces one level detection and one full-resolution final detection with its original class, score and contributing slice and level.
 
-#### Scenario: Nested small object is not absorbed by an enclosing bounding box
-- **WHEN** a small uncut object lies wholly inside a large diagonal object's
-  bounding box
-- **THEN** their Co-Visible IoU falls below threshold and boundary-extension and
-  same-slice guards prevent merging, so both objects survive separately
+#### Scenario: Retired flat settings
+- **WHEN** an authored or replayed config supplies `recombination.method` or a legacy growth bound
+- **THEN** strict validation rejects the obsolete fields.
 
-#### Scenario: Pulled-back cut fragment still matches its whole neighbor
-- **WHEN** detector jitter pulls a tile-cut edge inward beyond
-  `cut_tolerance_px` but within `seam_tolerance`, while its uncut perpendicular
-  axis agrees with the overlapping whole detection
-- **THEN** `sliver_rescue` matches the pulled-back fragment to the whole
-  detection instead of leaving a border duplicate
+### Requirement: Independent ablation switches
+Each stage SHALL expose the following boolean controls, defaulting to true. Disabling one rule SHALL yield the behavior below. A disabled parent makes subordinate options inert. Comparing enabled rules against the same inputs SHALL use deterministic edge and member ordering.
 
-### Requirement: Covisibility-fusion edge-aware box fusion
-Under `method: covis`, cluster boxes SHALL fuse each side independently via
-`edge_fusion` (`weighted_mean`, `weighted_median`, or `best_single`). When
-`prefer_whole_geometry` is enabled and whole members exist, only whole members
-SHALL contribute coordinates; otherwise each side SHALL fuse only members uncut
-on that side (or use outer extent / `cut_only_perp_mode` when cut-only), and
-cut flags SHALL be recomputed against the union of contributing slice windows.
+#### Scenario: Isolate one substep
+- **WHEN** the named control is disabled in the indicated stage with its parent active
+- **THEN** that stage exhibits the corresponding behavior below.
 
-#### Scenario: Clipped side does not shrink a whole detection
-- **WHEN** a tile-cut detection and a whole detection from an overlapping tile
-  merge into one cluster
-- **THEN** the clipped side never pulls the fused edge inward and the fused box
-  is marked uncut on all four sides
+| Scope | Control | Disabled behavior |
+|---|---|---|
+| Both | `enable_merge` | Pass through each accepted observation in the target coordinate space. |
+| Intra | `enable_same_slice_matching` | Skip same-slice duplicate edges. |
+| Intra | `enable_overlap_matching` | Skip edges between different slices. |
+| Cross | `enable_whole_box_matching` | Skip whole-to-whole edges. |
+| Cross | `enable_cut_bridging` | Skip edges involving a seam-cut member, including diagonal absorption. |
+| Both | `enable_boundary_extension_check` | Omit the boundary-extension veto. Rescue still requires positive seam evidence. |
+| Both | `enable_sliver_rescue` | Omit the sliver exception from matching and verification. |
+| Cross | `enable_diagonal_cut_absorption` | Omit the diagonal exception from matching and verification. |
+| Both | `enable_transitive_stitching` | Accept disjoint direct pairs only, in edge order. |
+| Both | `enable_exclusivity_check` | Skip component conflict checks. Pair eligibility still applies. |
+| Both | `enable_cluster_verification` | Skip the proposed cluster's member-by-member geometry check. |
+| Both | `enable_edge_fusion` | Copy the highest-score geometry-eligible member's box, with stable ties. |
+| Both | `enable_whole_geometry_preference` | Include cut members in the geometry pool. Per-side eligibility still applies during fusion. |
+| Cross | `enable_resolution_weighting` | Use unit resolution factors for geometry. |
+| Both | `enable_class_voting` | Select the highest-score member's class, with stable ties. |
+| Both | `enable_score_aggregation` | Take the maximum input score in the cluster. |
+| Cross | `enable_unresolved_cut_removal` | Emit strict-cut finals alongside whole finals. |
 
-#### Scenario: Multi-view fusion reduces unbiased edge noise
-- **WHEN** an object is detected whole in multiple overlapping slices with
-  independent edge perturbations
-- **THEN** `edge_fusion: weighted_mean` averages corresponding uncut edges by
-  weight rather than selecting one noisy box or inflating via envelope
+#### Scenario: Independent geometry and class
+- **WHEN** edge fusion is disabled and voting is enabled
+- **THEN** geometry comes from one eligible member and the voted class can differ from that member's class.
 
-### Requirement: Covisibility-fusion cross-level compilation
-Under `method: covis`, Stage 2 SHALL match whole-vs-whole cross-level pairs by
-full-resolution IoU (`>= cross_level.iou_threshold`), bridge seam-cut detections
-via Co-Visible IoU and optional guarded `diagonal_cut_absorption` when
-`allow_cut_bridging` is true, forbid bridging distinct whole same-level boxes,
-verify clusters at `cross_level.level_verify_covis_iou`, weight box coordinates
-by `score * (level_scale ** resolution_weight_power)`, and optionally drop
-unresolved tile-cut finals.
+#### Scenario: Isolate transitive stitching
+- **WHEN** edges link A to B and B to C, and transitive stitching is disabled
+- **THEN** at most one pair merges and the third observation survives as a singleton before any final cut removal.
 
-#### Scenario: Finer resolution anchors box geometry across levels
-- **WHEN** an object is detected whole at both a fine level and a coarser level
-  with `resolution_weight_power: 2.0`
-- **THEN** the fine level receives inverse-variance weight `(s_fine / s_coarse)^2`
-  relative to the coarse level in fused box coordinates even when the coarse
-  detection carries a slightly higher raw score
+### Requirement: Viewport matching and constrained stitching
+Intra-level pairs SHALL match by same-slice IoU or viewport-clipped IoU with minimum visible dimensions, boundary consistency and optional sliver rescue. Cross-level pairs SHALL match by full-resolution IoU for whole pairs or co-visible overlap for cut pairs, with optional guarded diagonal absorption. Every path SHALL require positive intersection and inclusive thresholds. Enabled exclusivity and verification checks SHALL guard every proposed union.
 
-#### Scenario: Coarser whole box bridges disconnected finer cut halves
-- **WHEN** a missing tile leaves two disconnected cut pieces at a finer level
-  and a coarser level detects the whole object covering both
-- **THEN** Stage 2 bridges both cut pieces with the coarser whole box into one
-  uncut final detection without merging distinct whole finer-level objects
+#### Scenario: Candidate enumeration is exact
+- **WHEN** spatial indexing and exhaustive enumeration process the same observations
+- **THEN** they yield identical ordered outputs, including contributor provenance and ties.
 
-#### Scenario: Guarded diagonal cut absorption preserves nearby small cut teeth
-- **WHEN** a small cut detection inside a giant diagonal object's bounding box
-  touches the same tile border as the diagonal object but spans only a small
-  fraction of the diagonal's cut-axis extent inside that tile
-- **THEN** `cut_axis_1d_iou` rejects the false merge while still absorbing a
-  true tight diagonal half spanning the diagonal's cut-axis extent
+#### Scenario: Three-tile spine
+- **WHEN** consecutive clipped observations satisfy both minimum dimensions and match and verification thresholds, all four outer sides are observed, and stitching is enabled
+- **THEN** the three observations form one uncut level detection. A seam narrower than the minimum cannot supply a co-visible edge.
 
-### Requirement: Covisibility-fusion class voting and score aggregation
-Under `method: covis`, class assignment SHALL follow `cross_level.class_voting`
-(`whole_weighted`, `all_weighted`, or `max_score`) weighted by
-`score * (level_scale ** cross_level.class_resolution_power)`, and final
-confidence SHALL follow `cross_level.score_aggregation`
-(`max_whole_preferred`, `max`, or `consensus_boost`), recording all distinct
-cluster classes on `merged_class_ids` with the resolved class first.
+#### Scenario: Cut bridge with a whole coarse view
+- **WHEN** a coarser whole observation passes bridging and verification against two disconnected finer fragments
+- **THEN** both can join the same cluster while exclusivity prevents joining two distinct whole observations from one level.
 
-#### Scenario: Cut fragment class flip does not override a whole detection
-- **WHEN** a tile-cut detection is misclassified with higher raw score than an
-  overlapping whole detection of the true class under
-  `class_voting: whole_weighted`
-- **THEN** the merged detection carries the whole detection's class and records
-  the losing cut class in `merged_class_ids`
+#### Scenario: Guarded diagonal absorption
+- **WHEN** a fine seam-cut tip satisfies the diagonal IoS and outer-edge tests but spans less than the required fraction by cut-axis 1D IoU
+- **THEN** the diagonal exception cannot supply an edge.
 
-### Requirement: Exact spatial candidate indexing for covisibility-fusion
-Covisibility-fusion candidate generation SHALL prune non-overlapping pairs
-(tile-grid neighbor windows and overlap-strip filtering in Stage 1;
-`x1`-sorted sweep-and-prune in Stage 2) while producing output identical to an
-unpruned all-pairs evaluation.
+### Requirement: Stage-local geometry, class and score resolution
+Each stage SHALL resolve geometry, class and confidence independently using its own config. Seam cuts SHALL govern whole-preferred geometry, voting and scoring. Strict interior cuts SHALL govern final removal. The level-to-full-resolution lift SHALL use realized per-axis scale. Cross-level voting SHALL count each level detection once with its resolved class and score. Final provenance SHALL retain all contributing slice classes.
 
-#### Scenario: Indexed and unpruned outputs agree exactly
-- **WHEN** the same frame predictions are recombined with spatial candidate
-  indexing versus exhaustive all-pairs candidate generation
-- **THEN** the resulting detections, bounding boxes, scores, and classes are
-  identical
+#### Scenario: Pulled-back misclassified tip
+- **WHEN** an edge lies 8 level pixels from an interior border with strict tolerance 2.5 and seam tolerance 14, and the tip merges with a correctly classified whole view
+- **THEN** the tip is seam-cut for whole preference, the whole view determines whole-preferred geometry, class and score, and the tip alone would survive strict-cut removal.
 
-### Requirement: Strict schema invariants for covisibility-fusion
-Configuration validation SHALL reject contradictory `covis` settings at load
-time, enforcing ordered tolerance bounds (`cut_tolerance_px <= seam_tolerance.min_px <= max_px`),
-consistent stage thresholds (`slice_verify_covis_iou <= covis_iou_threshold <= same_slice_iou_threshold`,
-`level_verify_covis_iou <= cross_level.iou_threshold`, `corner_min_1d_iou <= perp_axis_1d_iou`),
-and `diagonal_cut_absorption.enabled` requiring `allow_cut_bridging`.
-
-#### Scenario: Contradictory consistency threshold rejected
-- **WHEN** `recombination.within_level.slice_verify_covis_iou` exceeds
-  `recombination.within_level.covis_iou_threshold`
-- **THEN** configuration validation fails before inference or evaluation starts
-
-#### Scenario: Diagonal absorption without cut bridging rejected
-- **WHEN** `recombination.cross_level.diagonal_cut_absorption.enabled` is true
-  and `recombination.cross_level.allow_cut_bridging` is false
-- **THEN** configuration validation fails before inference or evaluation starts
+#### Scenario: Stage-local cut tolerance
+- **WHEN** the cross-level tolerance changes
+- **THEN** Stage 2 recomputes its cut flags from observation geometry and windows, and the emitted level rows stay identical.
