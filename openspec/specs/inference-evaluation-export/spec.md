@@ -53,21 +53,19 @@ contract itself rather than from values the command just assigned.
 - **THEN** verification fails before a forward pass
 
 ### Requirement: Recombination override precedence
-Infer and eval SHALL accept overrides to recombination/result policy (merge
-method, match metric, matching mode, thresholds) and runtime slice geometry
-(level policy, overlap ratio, maximum level count), and SHALL refuse changes to
-model architecture, class mapping, target schema, or model-coupled preprocessing
-naming the offending field. No slicing override SHALL be silently discarded.
+Infer and eval SHALL accept stage-local recombination and result policy overrides and runtime slice geometry overrides (level policy, overlap ratio, maximum level count). They SHALL refuse changes to model architecture, class mapping, target schema or model-coupled preprocessing naming the offending field. No slicing override SHALL be silently discarded.
 
 #### Scenario: Post-hoc threshold choice
-- **WHEN** the cross-level threshold is overridden
-- **THEN** final recombination identity changes while compatibility identities
-  remain fixed
+- **WHEN** an active cross-level IoU threshold is overridden
+- **THEN** the final merge identity changes and level merge and compatibility identities stay fixed.
 
 #### Scenario: Post-hoc strategy choice
-- **WHEN** the merge method or match metric is overridden at infer/eval time
-- **THEN** the override is accepted, recorded on merge rows, and moves only the
-  recombination identity
+- **WHEN** an infer/eval override selects a removed strategy
+- **THEN** configuration resolution rejects the override before prediction.
+
+#### Scenario: Post-hoc ablation
+- **WHEN** a compatible resolved training run is evaluated with `recombination.cross_level.enable_merge=false`
+- **THEN** its level detections are lifted individually and the training checkpoint and its compatibility identities stay fixed.
 
 #### Scenario: Post-hoc pyramid choice
 - **WHEN** the level policy, overlap ratio, or maximum level count is overridden at
@@ -130,9 +128,9 @@ slicing runs at runtime without re-preparation.
   the eval root or augmented training run
 
 #### Scenario: Augmenting a training run with multiple evaluations
-- **WHEN** `sati eval <run_dir> --name iou50 recombination.match_metric=intersection_over_union`
+- **WHEN** `sati eval <run_dir> --name no_res_weight recombination.cross_level.resolution_weight_power=0`
   runs
-- **THEN** outputs land in `<run_dir>/eval/iou50/` without touching training
+- **THEN** outputs land in `<run_dir>/eval/no_res_weight/` without touching training
   artifacts or prior eval leaves
 
 #### Scenario: Re-sliced evaluation without re-preparation
@@ -217,3 +215,10 @@ policy fields and SHALL never refuse a run.
 #### Scenario: Divergence never refuses
 - **WHEN** a runtime stack diverges from the trained stack by any amount
 - **THEN** the run proceeds and writes results
+
+### Requirement: Per-slice prediction policy
+SATI SHALL pass prediction.iou and prediction.agnostic_nms to the per-slice prediction backend. It SHALL source the confidence cutoff from prediction.confidence_threshold for backend prediction, direct slice-prediction inputs to recombination and raw prediction overlays. Fusion switches SHALL operate after this cutoff and SHALL NOT modify backend training or validation parameters.
+
+#### Scenario: Bypassing fusion keeps detector policy
+- **WHEN** both merge stages are disabled
+- **THEN** the backend receives the same prediction arguments, and a supplied slice prediction below the cutoff is excluded while one at the cutoff is eligible.

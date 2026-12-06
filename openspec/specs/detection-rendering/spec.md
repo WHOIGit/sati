@@ -33,10 +33,10 @@ image.
 
 ### Requirement: Each artifact depicts one pipeline state
 Per-level images SHALL show confidence-filtered slice predictions (uncombined)
-and within-level winners (combined) in that level's coordinates. Stacked images
+and resolved intra-level detections (combined) in that level's coordinates. Stacked images
 SHALL show those same two stages across all levels in full-resolution
 coordinates, distinguishing boxes by contributing level. The final image SHALL
-show cross-level winners.
+show resolved cross-level detections.
 
 #### Scenario: Attributing a lost box
 - **WHEN** a detection appears in a level's uncombined image but not in that
@@ -46,7 +46,7 @@ show cross-level winners.
 #### Scenario: Stacked images are distinct states
 - **WHEN** both stacked images are written
 - **THEN** the uncombined one contains every level's confidence-filtered slice
-  predictions and the combined one contains every level's within-level winners
+  predictions and the combined one contains every level's resolved intra-level detections
 
 ### Requirement: Artifacts are drawn on their own state's canvas
 Level-indexed images SHALL be drawn on that level's realized pixel dimensions, and

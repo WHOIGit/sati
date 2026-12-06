@@ -51,119 +51,89 @@ the full-resolution frame.
 - **WHEN** a coarse whole-level window is smaller than nominal
 - **THEN** the emitted slice is not upscaled from that coarse level's pixels
 
-### Requirement: Two-stage recombination strategies
-The system SHALL confidence-filter detections, match within each level, then map
-winners to full resolution and match across levels. Each stage SHALL pick
-cluster winners by score with a deterministic tie-break, either discarding
-non-winners (`nms`, default) or replacing the winner's box with the cluster
-envelope (`greedy_nmm`, selectable), preserving the winner's score and class in
-both modes.
-
-#### Scenario: Fragment outranks whole detection
-- **WHEN** a slice-clipped fragment and the whole detection of the same object
-  match, and the fragment carries the higher score
-- **THEN** under `greedy_nmm` the merged box covers the whole object regardless of
-  which member won
-
-#### Scenario: Default suppression mode
-- **WHEN** no method is configured
-- **THEN** each surviving detection's box is exactly one input box
-
-#### Scenario: Final detection
-- **WHEN** a detection survives cross-level matching
-- **THEN** its final box is in full-frame full-resolution coordinates and records
-  its contributing source levels
-
-### Requirement: Bounded merge growth
-A merge SHALL replace the winner's box with the cluster envelope only when the
-envelope's area is at most a configured multiple of the winner's own area;
-otherwise the winner SHALL retain its own box. Matched members SHALL be consumed
-either way, so the bound never changes how many detections survive — only their
-geometry. The bound SHALL be recorded in the recombination identity regardless of
-the selected method.
-
-#### Scenario: Large false positive contains a small true detection
-- **WHEN** a small high-scoring detection matches a much larger low-scoring box
-  whose envelope would exceed the bound
-- **THEN** the surviving detection keeps its own box and the larger box is still
-  removed as a duplicate
-
-#### Scenario: Bound does not change detection count
-- **WHEN** the same input is recombined at two different growth bounds
-- **THEN** the number of surviving detections is equal
-
-### Requirement: Configurable match metric
-Cluster membership SHALL be decided by a configurable metric —
-intersection-over-union or intersection-over-smaller — compared strictly greater
-than the stage threshold. The default SHALL be intersection-over-smaller, because
-a slice-clipped fragment is a strict subset of its whole detection and therefore
-cannot exceed any usable intersection-over-union threshold.
-
-#### Scenario: Nested fragment
-- **WHEN** one detection is wholly contained in another
-- **THEN** intersection-over-smaller matches them and
-  intersection-over-union equals their area ratio
-
-#### Scenario: Threshold boundary
-- **WHEN** the metric equals the threshold exactly
-- **THEN** the pair does not match
-
 ### Requirement: Class-agnostic matching by default
-Matching SHALL ignore class by default, so that one object cannot retain two
-detections that differ only in class, and the highest-scoring member's class
-SHALL become the merged detection's class. Class-aware matching SHALL remain
-selectable.
-
-#### Scenario: Duplicate with disagreeing class
-- **WHEN** two detections of the same object carry different classes and match
-- **THEN** one detection survives, carrying the higher-scoring member's class
+Each stage SHALL default to `class_agnostic=true`. A class-aware stage SHALL admit edges only between members with equal input classes. Stage 2 SHALL use the resolved class of each level detection.
 
 #### Scenario: Class-aware ablation
-- **WHEN** class-agnostic matching is disabled
-- **THEN** a detection only matches detections of its own class
+- **WHEN** only the cross-level stage enables class-aware matching
+- **THEN** intra-level clusters and their classes stay fixed and two differently classified level detections cannot match.
 
-### Requirement: Whole boxes outrank tile-cut boxes
-When `recombination.prefer_whole_boxes` is enabled, a cluster whose top-scoring
-member ends on an interior border of its own slice SHALL take the box of its
-highest-scoring member that was seen whole, else the cluster envelope under the
-merge-growth bound, keeping the top-scoring member's score and class. Borders
-on the level's own edge SHALL NOT count as cuts. The option SHALL default to off.
+#### Scenario: Duplicate with disagreeing class
+- **WHEN** a class-agnostic stage merges observations with different classes
+- **THEN** one detection survives with the class resolved by that stage's voting policy.
 
-#### Scenario: Cut half outscores the whole object
-- **WHEN** a box cut by one slice's border outscores the matching whole box from
-  an overlapping slice
-- **THEN** the merged detection has the whole box and the cut box's score
+### Requirement: Two-stage covisibility fusion
+SATI SHALL use only `covis_fusion`. Its strict recombination config SHALL contain only `intra_level` and `cross_level`, both enabled by default. Each stage SHALL read only its own settings and input observations. Bypass SHALL preserve one output per accepted input, transform coordinates, retain provenance and skip all child operations. The prediction confidence cutoff SHALL apply before either stage.
 
-#### Scenario: No slice saw the object whole
-- **WHEN** an object wider than the overlap is cut by both slices that see it
-- **THEN** the merged detection is the envelope of the cut pieces
+#### Scenario: Bypass both stages
+- **WHEN** both stages set `enable_merge=false`
+- **THEN** each accepted slice prediction produces one level detection and one full-resolution final detection with its original class, score and contributing slice and level.
 
-#### Scenario: Option off
-- **WHEN** `prefer_whole_boxes` is not enabled
-- **THEN** recombination output is unchanged (no whole-box promotion occurs),
-  while the boolean flag is still hashed unconditionally in
-  `recombination_hash` (`level_merge` and `final_merge`, version 5) and
-  `config_hash`
+#### Scenario: Retired flat settings
+- **WHEN** an authored or replayed config supplies `recombination.method` or a legacy growth bound
+- **THEN** strict validation rejects the obsolete fields.
 
-### Requirement: Optional removal of tile-cut final boxes
-When `recombination.drop_tile_edge_boxes` is enabled, final detections whose box
-is still cut by tiling SHALL be removed after cross-level matching. A box is still
-cut when it is a single slice's box ending on that slice's interior border, or a
-stitched envelope with a side that no contributing slice extends past. Enabling
-it SHALL require `prefer_whole_boxes`, and the boolean flag SHALL be hashed
-unconditionally in the `final_merge` `recombination_hash` (version 5) and
-`config_hash`.
+### Requirement: Stage controls and disabling values
+Each stage SHALL support the following controls in deterministic comparisons on the same inputs. Matching, seam rescue, transitive stitching, exclusivity, verification and whole-geometry preference are built into each applicable stage.
 
-#### Scenario: Lone sliver at a tile border
-- **WHEN** a final detection is a single slice's box ending on that slice's
-  interior border and no slice saw the object whole
-- **THEN** it is removed
+#### Scenario: Select a stage control
+- **WHEN** a stage uses a setting in the table
+- **THEN** its behavior follows the corresponding row.
 
-#### Scenario: Object split across tiles
-- **WHEN** a stitched envelope's sides are each seen past by some contributing
-  slice
-- **THEN** it is kept
+| Scope | Setting | Effect |
+|---|---|---|
+| Both | `enable_merge=false` | Bypass the stage and preserve each accepted observation. |
+| Both | `class_agnostic=false` | Only equal input classes can match. |
+| Intra | `same_slice_iou_threshold=1.0` | Only identical boxes can match within a slice. |
+| Both | `edge_fusion_mode=best_single` | Select the highest-weight eligible coordinate for each edge. |
+| Intra | `cut_only_perp_mode=fuse_uncut` | Apply ordinary per-side fusion on the perpendicular axis of a cut-only cluster. |
+| Both | `class_voting_mode=max_score` | Use the highest-scoring member's class. |
+| Both | `score_aggregation_mode=max` | Use the maximum score across all members. |
+| Cross | `resolution_weight_power=0` | Give geometry weights no resolution factor. |
+| Cross | `enable_unresolved_cut_removal=false` | Keep strictly cut finals. |
 
-#### Scenario: Removal without whole-box preference
-- **WHEN** `drop_tile_edge_boxes` is enabled without `prefer_whole_boxes`
-- **THEN** configuration validation fails
+#### Scenario: Disable resolution weighting
+- **WHEN** the cross-level stage uses weighted mean geometry and resolution power zero
+- **THEN** the eligible coordinates are weighted by score alone.
+
+### Requirement: Viewport matching and constrained stitching
+Intra-level pairs SHALL match by same-slice IoU or viewport-clipped IoU with minimum visible dimensions, boundary consistency and sliver rescue. Cross-level pairs SHALL match by full-resolution IoU for whole pairs or co-visible overlap for cut pairs, with guarded diagonal absorption. Every path SHALL require positive intersection and inclusive thresholds. Exclusivity and verification checks SHALL guard every proposed union.
+
+#### Scenario: Independent cluster verification
+- **WHEN** a stage proposes a union, even with a zero matching threshold
+- **THEN** each member must meet its fixed viewport-clipped verification IoU (0.40 intra-level, 0.30 cross-level) or qualify for a seam rescue.
+
+#### Scenario: Candidate enumeration is exact
+- **WHEN** spatial indexing and exhaustive enumeration process the same observations
+- **THEN** they yield identical ordered outputs, including contributor provenance and ties.
+
+#### Scenario: Three-tile spine
+- **WHEN** consecutive clipped observations satisfy both minimum dimensions and match and verification thresholds, all four outer sides are observed, and stitching is enabled
+- **THEN** the three observations form one uncut level detection. A seam narrower than the minimum cannot supply a co-visible edge.
+
+#### Scenario: Cut bridge with a whole coarse view
+- **WHEN** a coarser whole observation passes bridging and verification against two disconnected finer fragments
+- **THEN** both can join the same cluster while exclusivity prevents joining two distinct whole observations from one level.
+
+#### Scenario: Guarded diagonal absorption
+- **WHEN** a fine seam-cut tip satisfies the diagonal IoS and outer-edge tests but spans less than the required fraction by cut-axis 1D IoU
+- **THEN** the diagonal exception cannot supply an edge.
+
+#### Scenario: Clipping creates an apparent outer edge
+- **WHEN** a fine observation aligns only with the tile boundary introduced by clipping the coarse box
+- **THEN** the outer-edge guard rejects diagonal absorption. IoS and cut-axis IoU still use the clipped coarse box.
+
+#### Scenario: Verifying slivers observed at different scales
+- **WHEN** a provisional cluster needs sliver rescue to retain a member
+- **THEN** a contributing observation must verify that seam, and the proposed geometry must extend beyond it by more than both observations' seam tolerances.
+
+### Requirement: Stage-local geometry, class and score resolution
+Each stage SHALL resolve geometry, class and confidence independently using its own config. Seam cuts SHALL govern whole-preferred geometry, voting and scoring. Strict interior cuts SHALL govern final removal. The level-to-full-resolution lift SHALL use realized per-axis scale. Cross-level voting SHALL count each level detection once with its resolved class and score. Final provenance SHALL retain all contributing slice classes.
+
+#### Scenario: Pulled-back misclassified tip
+- **WHEN** an edge lies 8 level pixels from an interior border with strict tolerance 2.5 and seam tolerance 14, and the tip merges with a correctly classified whole view
+- **THEN** the tip is seam-cut for whole preference, the whole view determines whole-preferred geometry, class and score, and the tip alone would survive strict-cut removal.
+
+#### Scenario: Stage-local cut tolerance
+- **WHEN** the cross-level tolerance changes
+- **THEN** enabled final removal uses the new tolerance against contributor windows and reports the number removed. With removal disabled the complete result stays identical.

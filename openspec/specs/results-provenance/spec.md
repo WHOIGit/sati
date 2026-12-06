@@ -22,56 +22,38 @@ on merge rows.
 - **THEN** the results and sidecar schema version increases
 
 ### Requirement: Absorbed class provenance
-Merge rows SHALL record every distinct class present in the cluster that produced
-them, the winner's class first and the remainder ascending, so that a
-class-agnostic merge never makes a class disagreement unrecoverable. The column
-SHALL be written in every method and matching mode, and a single-member cluster
-SHALL write a one-element list rather than a null.
+Each merge row SHALL list every distinct contributing slice class in `merged_class_ids`, with the resolved class first and remaining IDs ascending. This SHALL hold for voting, fallback selection and bypasses.
+
+#### Scenario: One level detection carries a disagreement
+- **WHEN** a final cluster contains one level detection that absorbed two classes
+- **THEN** the final list retains both even though the level detection supplied one vote. A single original slice prediction yields a one-element list.
 
 #### Scenario: Agnostic merge over disagreeing classes
-- **WHEN** class-agnostic matching merges detections of different classes
-- **THEN** the merge row's class is the winner's and its absorbed-class list
-  contains every class in the cluster
+- **WHEN** a class-agnostic stage merges different input classes
+- **THEN** the row records every contributing class with its resolved class first.
 
 #### Scenario: No disagreement
-- **WHEN** a cluster has one member
-- **THEN** the absorbed-class list has exactly that member's class
+- **WHEN** all original contributors have the same class
+- **THEN** the list contains that class exactly once.
 
 ### Requirement: Result provenance
-Every result row SHALL record applicable config, dataset, prepared dataset,
-target schema, class mapping, model config, preprocessing, effective
-preprocessing, checkpoint, and scoped recombination identities (method, metric,
-mode, confidence filter, scoped thresholds) plus frame/split/run/schema context.
-`preprocessing_hash` SHALL describe the trained pyramid and
-`effective_preprocessing_hash` the runtime pyramid, equal unless re-sliced.
-
-#### Scenario: Final merge provenance
-- **WHEN** a final merge row is written
-- **THEN** its recombination hash covers both merge scopes
+Each result row SHALL record applicable config, dataset, prepared dataset, target schema, class mapping, model config, trained and effective preprocessing, checkpoint and scoped recombination identities plus frame/split/run/schema context. Level hashes SHALL include the input cutoff and effective intra-level settings. Final hashes SHALL also include effective cross-level settings. Parameter activity SHALL depend only on configuration.
 
 #### Scenario: Metric change moves identity
-- **WHEN** two runs differ only in match metric or merge method
-- **THEN** their recombination identities differ and every compatibility identity
-  is equal
+- **WHEN** an active cross-level parameter changes
+- **THEN** the final merge and infer/eval config hashes change while the level merge hash, level detection values, and compatibility identities stay fixed.
 
 #### Scenario: Re-sliced run is self-describing
-- **WHEN** a result row is read without access to its run directory
-- **THEN** comparing its effective preprocessing identity to its preprocessing
-  identity establishes whether the run re-sliced, without consulting any other
-  artifact
+- **WHEN** a result row is read without its run directory
+- **THEN** the reader can compare its trained and effective preprocessing identities to establish whether the run re-sliced. Without overrides those identities are equal.
+
+#### Scenario: Final merge provenance
+- **WHEN** a final row is written
+- **THEN** its merge identity includes the input cutoff and effective settings of both stages.
 
 #### Scenario: Unoverridden run
-- **WHEN** a run uses the checkpoint's own pyramid
-- **THEN** its effective preprocessing identity equals its preprocessing identity
-
-### Requirement: Per-strategy merge identity
-Merge rows SHALL name the resolved merge method, and the strategy version carried
-in the recombination identity SHALL be that strategy's own version, so adding or
-revising one strategy does not appear to change another.
-
-#### Scenario: Suppression baseline unchanged
-- **WHEN** a run selects the suppression method
-- **THEN** its merge rows name that method at its own unchanged version
+- **WHEN** the runtime pyramid uses the checkpoint's preprocessing
+- **THEN** the effective and trained preprocessing identities match.
 
 ### Requirement: Shared canonical hash mechanics
 Hash sources SHALL be declared in a Honbu `HashRegistry` using Honbu's
@@ -148,24 +130,26 @@ exported portable-model bytes; no checkpoint ID SHALL be generated.
 - **THEN** both byte identities are recorded without interchangeability
 
 ### Requirement: Command-aware config identity
-`config_hash` SHALL be declared as a pure (`reads_inputs=False`) command-scoped
-Honbu `FieldHash` covering only active-command behavioral fields, excluding
-output blocks, `output_root`, `prepared_cache_root`, `experiment.name`,
-`training.device`, `rendering`, `prediction`, generated runtime identities,
-and inactive command branches.
+The pure command-scoped config hash SHALL cover active behavioral fields. Exclude output blocks, output and cache roots, experiment name, training device, rendering, backend NMS settings, generated runtime identities and inactive command branches. Infer and eval SHALL include the prediction confidence cutoff and effective fusion settings.
 
 #### Scenario: Output directory changes
-- **WHEN** only output placement, `experiment.name`, or `training.device`
-  changes
-- **THEN** `config_hash` and `config_id` remain unchanged
+- **WHEN** only output placement, experiment name or training device changes
+- **THEN** config hash and config ID stay equal.
 
 ### Requirement: Current config identity
-`config_hash` SHALL project active-command fields in the config's bare key
-namespace without synthetic wrappers, omit `PortablePath`-marked fields
-(including local `model.weights.uri`), include library weight asset names when
-`source=library`, and hash `recombination.prefer_whole_boxes` and
-`recombination.drop_tile_edge_boxes` unconditionally. Initialization checkpoint
-bytes SHALL be recorded separately in Wave 2 `init_checkpoint_hash`.
+Config identity SHALL use the bare config namespace, omit PortablePath fields including local weight URIs, include library weight asset names, and use the same effective fusion projection as the merge hash sources and hash inspection. Resolved configuration SHALL retain inactive fields. Initialization checkpoint bytes SHALL be recorded separately in Wave 2 init_checkpoint_hash.
+
+#### Scenario: Class-aware stage
+- **WHEN** a stage requires equal input classes and only its voting mode changes
+- **THEN** the merge hash sources and digests and infer/eval config hashes stay equal while resolved configs record the authored mode.
+
+#### Scenario: Strict tolerance with removal disabled
+- **WHEN** strict-cut removal is disabled on an enabled cross-level stage
+- **THEN** changing its strict tolerance leaves the complete recombination result and the final-merge and infer/eval config identities equal.
+
+#### Scenario: Stage bypass
+- **WHEN** a stage is bypassed
+- **THEN** its effective settings consist solely of `enable_merge=false`.
 
 #### Scenario: Checkout relocation
 - **WHEN** equivalent behavior resolves under two roots
@@ -232,17 +216,23 @@ changes move both.
   `model_config_hash` remains equal
 
 ### Requirement: Declared unhashed behavioral configuration
-The per-slice prediction parameters SHALL be recorded in every run's resolved
-configuration artifacts while remaining outside every compatibility identity. This
-exclusion SHALL be intentional and guarded: the configuration block SHALL appear in
-no command's hashed projection, and a test SHALL fail if it is ever added without a
-deliberate identity version change.
+Per-slice backend NMS IoU and class policy SHALL be recorded in resolved configs and excluded from behavioral and compatibility hashes. The prediction confidence cutoff SHALL be recorded and hashed for infer/eval config and for both recombination scopes because it filters the inputs even to bypassed stages. It SHALL be excluded from compatibility identities.
 
 #### Scenario: Recorded but not identity-bearing
-- **WHEN** two runs differ only in a per-slice prediction parameter
-- **THEN** the difference is visible in each run's resolved configuration while every
-  compatibility identity is equal
+- **WHEN** only prediction.iou or prediction.agnostic_nms changes
+- **THEN** resolved configs show the difference and all hashes of configuration and recombination remain equal.
 
 #### Scenario: Accidental inclusion is caught
-- **WHEN** the prediction block is added to a command's hashed projection
-- **THEN** the guard test fails, forcing the identity version change to be deliberate
+- **WHEN** the infer/eval config projection includes the whole prediction block
+- **THEN** the hash-source test detects the unintended inclusion of backend NMS settings.
+
+#### Scenario: Cutoff changes with bypassed stages
+- **WHEN** both stages are bypassed and the input confidence cutoff changes
+- **THEN** both scoped merge hashes and the infer/eval config hash change.
+
+### Requirement: Covisibility fusion identity
+Merge rows SHALL identify `covis_fusion` in `merge_strategy_name`; both scoped hash sources SHALL carry the algorithm name and strategy version 3, including when stages pass observations through.
+
+#### Scenario: No clustering enabled
+- **WHEN** both stages are bypassed
+- **THEN** the recorded identity still identifies the algorithm version, row scope, input cutoff and applicable stage bypasses.
