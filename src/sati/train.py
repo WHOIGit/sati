@@ -5,7 +5,10 @@ from __future__ import annotations
 import csv
 import json
 import shutil
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING, Any
 
 import yaml
@@ -138,7 +141,7 @@ def summarize_training_csv(
     with native_csv.open(newline="") as handle:
         rows = [
             {k.strip(): (v.strip() if isinstance(v, str) else v) for k, v in row.items() if k}
-            for row in csv.DictReader(handle)
+            for row in csv.DictReader(line for line in handle if line.endswith("\n"))
         ]
     if not rows:
         return None, None
@@ -174,6 +177,37 @@ def summarize_training_csv(
             metrics[_METRIC_NAMES.get(key, f"ultralytics.{key}")] = parsed
     best = {"epoch": best_epoch, "metrics": metrics}
     return progress, best
+
+
+@contextmanager
+def _publish_training_progress(run: Run, native_csv: Path):
+    """Observe the rank-zero epoch journal, including fits launched in DDP workers."""
+    stop = Event()
+
+    def observe():
+        stamp = None
+        while True:
+            finished = stop.wait(1)
+            try:
+                current = native_csv.stat().st_mtime_ns
+            except FileNotFoundError:
+                current = None
+            if current is not None and current != stamp:
+                progress, best = summarize_training_csv(native_csv)
+                if progress is not None and best is not None:
+                    run.record_best(**best)
+                    run.record_progress(progress)
+                stamp = current
+            if finished:
+                return
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        observer = executor.submit(observe)
+        try:
+            yield
+        finally:
+            stop.set()
+            observer.result()
 
 
 def copy_native_figures(native_root: Path, figures_root: Path) -> list[Path]:
@@ -291,11 +325,8 @@ def execute_train_run(
                 )
 
             resume_from = _resolve_resume_checkpoint(run) if run.resuming else None
-            native: BackendTrainingArtifacts = backend.train(
-                data_yaml,
-                cfg,
-                resume_from=resume_from,
-            )
+            with _publish_training_progress(run, native_root / "results.csv"):
+                native = backend.train(data_yaml, cfg, resume_from=resume_from)
             native_root = native.root
             if cfg.training_outputs.checkpoints.dir is None:
                 raise RuntimeError("training_outputs.checkpoints.dir was not resolved")

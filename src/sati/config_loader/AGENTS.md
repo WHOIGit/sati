@@ -14,7 +14,8 @@ Owns SATI-specific config loading glue and `prepare`'s dataset-identity pre-reso
 
 - All Hydra composition, search-path precedence (`--config-dir` → `./configs` → packaged defaults), and 8-phase resolution live in `honbu.flow`; SATI does not duplicate them.
 - `pre_resolve_prepared_identity` computes `dataset_hash`, `prepared_dataset_hash`, and `prepared_dataset_id` from raw source (or reads existing `<data.prepared.uri>/manifests/_metadata.json`), runs `check_authored_invariants` before injecting those `RESOLVED_ONLY` fields into the resolve mapping, and keeps `loaded.composed` pure. It is never called during read-only `inspect config`.
-- `prepared_product_reusable` verifies `<target>/manifest.json` (`state == "completed"`, matching `prepared_dataset_hash`) plus required `yolo/data.yaml` and `manifests/_metadata.json` files before short-circuiting `sati prepare`.
+- `prepared_product_reusable` verifies `<target>/manifest.json` (`state == "completed"`, matching `prepared_dataset_hash`) plus all four canonical Parquet manifests, their metadata sidecar, `yolo/data.yaml`, and the resolved config before short-circuiting `sati prepare`.
+- Training replay anchors bundled outputs to the supplied run directory. A staged worker with a missing prepared URI derives it from the final dataset and slicing settings and verifies any recorded identities. Loose resolved YAML retains its configured output target.
 - Resolution never writes to disk; Honbu's `open_run` writes `config/{composed.yaml,resolved.yaml,cli.txt,hashes/*.json}` and `manifest.json` after collision/scope validation.
 
 ## Verification

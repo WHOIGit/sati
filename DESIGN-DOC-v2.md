@@ -19,7 +19,7 @@ strategies, sampling, sweeps) that v1 intentionally pinned shut.
 | §5 | non-greedy NMM/LSNMS, favorability, edge penalty | greedy match + optional bounded merge (v1 §6.2) |
 | §6 | post-hoc recombination sweeps | — (enabled by v1's cache flag) |
 | §7 | per-level sampling weights, `negative_sample_ratio` | use-everything-once sampling (v1 §8) |
-| §8 | parameter-sweep config generation | single-run composition (v1 §3) |
+| §8 | config-driven training sweeps | single-run composition (v1 §3) |
 | §9 | per-scale mAP semantics | diagnostic-only breakdown (v1 §11) |
 | §10 | schema/manifest evolution & migration rules | — |
 | §11 | further features (not fleshed out) | — |
@@ -339,37 +339,40 @@ which carry no sampling weights; training-tree sampling must stay out of the eva
 
 Watch the per-scale eval breakdown (§9) to verify a starved level was actually fixed.
 
-## 8. Parameter-sweep config generation
+## 8. Config-driven training sweeps
 
-SATI owns sweep expansion (the Compose API was chosen over `@hydra.main` precisely so
-multirun never runs the process):
+A regular authored training config can include a top-level Honbu SweepBlock. For example,
+add the following to an experiment that already selects the dataset and model:
 
-- A **sweep spec** (YAML) names a base experiment plus override axes:
-
-  ```yaml
-  base: experiment/train_base
+```yaml
+sweep:
+  name: rates-and-seeds
   axes:
-    slicing.nominal_slice_size: [640, 1024]
-    slicing.downsample_factor: [2, 4]
-    recombination.cross_level.edge_favorability_penalty: [0.0, 0.2]
-  ```
+    training.lr: [0.001, 0.01]
+    runtime.seed: [1, 2]
+```
 
-- `sati sweep <spec>` expands the cartesian product, calls the command-aware resolver per
-  combination, and **writes N run directories each containing an authoritative
-  `config/resolved.yaml` plus the common provenance bundle** — sweep
-  generation is complete at that point and each run is independently `--resolved-config`
-  re-runnable.
-- Execution is decoupled from generation: `sati sweep --run` executes sequentially;
-  anything smarter (parallelism, schedulers, resumption) is out of scope — the run dirs are
-  plain artifacts any orchestrator can dispatch through exact `--resolved-config` replay.
-- Rows from all sweep members pool in `validation_results.parquet` and group by
-  `config_hash` / `recombination_hash`; recombination-only axes should instead use §6
-  sweeps, which skip model re-runs entirely.
+`sati train -c configs/rates.yaml` and forgiving positional `sati train rates` compose the
+same experiment. An enabled block with axes dispatches through Honbu. An inactive block
+runs the ordinary base job. Honbu owns expansion, covariant and group axes, validation,
+membership and sequential subprocess execution. SATI owns per-child prepared-product
+selection and detection metrics.
 
-> [!NOTE]
-> Undecided: whether the sweep spec supports paired/zipped axes and exclusion rules
-> (à la Hydra's sweeper plugins) or stays pure cartesian. Start cartesian; add pairing only
-> when a real experiment needs it.
+- `sati train -c configs/rates.yaml --plan` previews the children without writes.
+  `--init` stages them and writes `commands.txt`. Interactive execution confirms the plan;
+  unattended execution or staging uses `--yes` / `-y`.
+- The default parent directory is `{experiment.name}/sweeps/{sweep.name}` under
+  `output_root`. Each child lives at `<sweep_dir>/<runtime.config_id>/`. Its resolved
+  bundle records the product selected by its final data and slicing configuration.
+- `sati train --resolved <sweep_dir> --yes` continues outstanding children. Each worker
+  uses `sati train --resolved <child_dir> --resume`. Recompose the authored experiment
+  to change membership. Growth preserves completed children; retirement preserves artifacts.
+- `sati inspect config [CONFIG] --command train` previews an active sweep.
+  `sati inspect sweep <sweep_dir> [--compare]` reads status and best scores;
+  `sati render sweep <sweep_dir>` writes summary tables and figures. Rank by tile
+  validation mAP50–95 by default (maximize). A full-frame comparison requires completed
+  evaluations and a named full-frame metric. Child-derived rows and sidecars carry
+  `sweep_id` and `sweep_hash`. Cached post-hoc recombination follows §6.
 
 ## 9. Per-scale evaluation semantics
 

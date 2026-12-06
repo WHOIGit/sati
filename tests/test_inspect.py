@@ -441,6 +441,12 @@ def test_dataset_slice_and_result_summaries(tmp_path):
     )
     root = materialize_dataset(dataset, cfg, tmp_path / "prepared")
     dataset_summary = summarize_dataset(root)
+    authored = tmp_path / "survey.yaml"
+    authored.write_text(f"defaults: [/config, _self_]\ndata:\n  prepared:\n    uri: {root}\n")
+    for args in ([str(root)], [str(authored)], ["-c", str(authored)]):
+        result = runner.invoke(app, ["inspect", "dataset", *args, "--format", "json"])
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output)["n_frames"] == 1
     assert dataset_summary["n_frames"] == 1
     assert dataset_summary["hash_verification"]
     assert dataset_summary["zero_annotation_frames"] == 0

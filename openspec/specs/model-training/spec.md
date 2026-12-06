@@ -44,6 +44,14 @@ identities, registering `best_checkpoint` and `last_checkpoint`, recording live
 `best` and `progress`, completing `checkpoint_hash` and optional
 `init_checkpoint_hash`, and deactivating Ultralytics augmentation by default.
 
+#### Scenario: Authored learning rate
+- **WHEN** training.lr is set
+- **THEN** the stock backend uses AdamW with that base learning rate; a null rate uses backend optimizer selection
+
+#### Scenario: Live epoch publication
+- **WHEN** the backend writes completed validation epochs during fit
+- **THEN** a concurrent manifest reader can observe progress and the best tile-validation epoch before checkpoint finalization
+
 #### Scenario: Default seed
 - **WHEN** no seed override is authored
 - **THEN** `runtime.seed` is passed and recorded in `manifest.json` and

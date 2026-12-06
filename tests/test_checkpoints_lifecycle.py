@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import time
 
 import numpy as np
 import pytest
@@ -175,7 +176,15 @@ def test_resume_refuses_completed_and_config_drift_and_continues_failed_run(tmp_
             best, last = weights / "best.pt", weights / "last.pt"
             best.write_bytes(b"best")
             last.write_bytes(b"last")
-            (root / "results.csv").write_text("epoch,metrics/mAP50(B)\n0,0.5\n")
+            (root / "results.csv").write_text("epoch,metrics/mAP50(B)\n1,0.5\n")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                live = Manifest.load(cfg.training_outputs.dir)
+                if (live.data.get("progress") or {}).get("epochs_completed") == 1:
+                    break
+                time.sleep(0.05)
+            assert live.data["progress"]["epoch"] == 1
+            assert live.data["best"]["metrics"]["validation.map50"] == 0.5
             return BackendTrainingArtifacts(root=root, best=best, last=last)
 
     backend = SucceedFitBackend()

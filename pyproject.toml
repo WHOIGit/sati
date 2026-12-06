@@ -28,8 +28,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Pinned range per DESIGN-DOC-v1 §7 NOTE; the coordinate-contract tripwire test guards it.
-ultralytics = ["ultralytics>=8.3,<9"]
+# Verified coordinate contract and native save_dir override for relocated checkpoint resume.
+ultralytics = ["ultralytics>=8.4.102,<9"]
 # synth_dataset_builder stage-1 extras beyond core (numpy/opencv/shapely/typer/rich/
 # pyarrow/pydantic/PyYAML/pycocotools are already core deps). See DESIGN-DOC-SYNTH §10.
 synth = [

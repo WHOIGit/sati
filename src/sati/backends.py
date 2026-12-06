@@ -134,7 +134,10 @@ class UltralyticsBackend:
         }
         if resume_from is not None:
             kwargs["resume"] = str(resume_from)
+            # Ultralytics restores project/name from the checkpoint on resume.
+            kwargs["save_dir"] = str(cfg.training_outputs.backend.dir / "ultralytics")
         if cfg.training.lr is not None:
+            kwargs["optimizer"] = "AdamW"
             kwargs["lr0"] = cfg.training.lr
         if cfg.training.device is not None:
             kwargs["device"] = cfg.training.device

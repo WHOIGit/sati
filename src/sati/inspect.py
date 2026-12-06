@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import statistics
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -46,10 +47,13 @@ from honbu.materialize import (
     plan_materialization,
     render_file_drift,
 )
+from pydantic import ValidationError
 from rich.console import Console
 from rich.table import Table
 
 from sati.checkpoints import read_checkpoint_metadata
+from sati.config_loader import resolve_sati_config
+from sati.config_loader.conductor import _format_validation_error, training_replay_mapping
 from sati.config_schemas import CommandName, RootConfig
 from sati.errors import SatiError
 from sati.hashing import checkpoint_hash
@@ -88,13 +92,20 @@ def _is_run_dir(path: Path) -> bool:
     )
 
 
+@contextmanager
 def _refusal_context(fmt: str):
     if fmt == "json":
         def _on_error(err: HonbuError) -> None:
             typer.echo(json.dumps({"error": str(err), "type": type(err).__name__}))
 
-        return exit_on_refusal(prog="sati", on_error=_on_error)
-    return exit_on_refusal(prog="sati")
+        context = exit_on_refusal(prog="sati", on_error=_on_error)
+    else:
+        context = exit_on_refusal(prog="sati")
+    with context:
+        try:
+            yield
+        except ValidationError as exc:
+            raise RefusalError(_format_validation_error(exc)) from None
 
 
 def _flatten(value: dict[str, Any], prefix: str = "") -> dict[str, Any]:
@@ -703,7 +714,31 @@ def _is_deferred_prepare_template_error(
     return True
 
 
-@inspect_app.command("config", context_settings=HYDRA_CONTEXT_SETTINGS)
+def _inspect_source(
+    positionals: Sequence[str],
+    config: Path | None,
+    resolved: Path | None,
+    config_dirs: Sequence[Path] | None,
+    command: CommandSpec,
+):
+    if len(positionals) > 1:
+        raise RefusalError(f"expected at most one positional config; got {', '.join(positionals)}")
+    if positionals:
+        if config is not None:
+            raise RefusalError("positional [CONFIG] and -c/--config are mutually exclusive")
+        config = resolve_positional_config(
+            positionals[0], project=SATI_PROJECT, extra_dirs=config_dirs or (),
+        )
+    source, ref = select_config_source(
+        config=config, resolved=resolved, accepted=command.config_sources,
+    )
+    assert source is not None
+    return source, ref
+
+
+@inspect_app.command(
+    "config", context_settings=HYDRA_CONTEXT_SETTINGS, options_metavar="[OPTIONS] [CONFIG] [OVERRIDE]..."
+)
 def inspect_config(
     ctx: typer.Context,
     config: ConfigOpt = None,
@@ -718,20 +753,6 @@ def inspect_config(
     """Resolve and summarize a configuration without touching datasets or disk."""
     with _refusal_context(fmt):
         split = split_dash_rule(ctx.args)
-        if len(split.positionals) > 1:
-            raise RefusalError(
-                f"expected at most one positional config; got {', '.join(split.positionals)}"
-            )
-        positional_path: Path | None = None
-        if split.positionals:
-            if config is not None:
-                raise RefusalError("positional [CONFIG] and -c/--config are mutually exclusive")
-            positional_path = resolve_positional_config(
-                split.positionals[0],
-                project=SATI_PROJECT,
-                extra_dirs=config_dir or (),
-            )
-
         selected_command: CommandName = command or "train"
         if resolved is not None and command is None:
             inferred = _infer_run_command(resolved)
@@ -739,12 +760,7 @@ def inspect_config(
                 selected_command = inferred
 
         cmd_spec = COMMAND_REGISTRY.get(selected_command)
-        source, ref = select_config_source(
-            config=positional_path or config,
-            resolved=resolved,
-            accepted=cmd_spec.config_sources,
-        )
-        assert source is not None
+        source, ref = _inspect_source(split.positionals, config, resolved, config_dir, cmd_spec)
         loaded = load_config(
             source,
             ref,
@@ -755,7 +771,7 @@ def inspect_config(
         )
         try:
             res = honbu_resolve(
-                loaded.composed,
+                training_replay_mapping(loaded, ref) if selected_command == "train" else loaded.composed,
                 command=cmd_spec,
                 project=SATI_PROJECT,
                 replay=loaded.replay,
@@ -846,7 +862,9 @@ def inspect_config_compare(
             typer.echo(render_comparison(comparison))
 
 
-@inspect_app.command("config-drift", context_settings=HYDRA_CONTEXT_SETTINGS)
+@inspect_app.command(
+    "config-drift", context_settings=HYDRA_CONTEXT_SETTINGS, options_metavar="[OPTIONS] [CONFIG] [OVERRIDE]..."
+)
 def inspect_config_drift(
     ctx: typer.Context,
     config: ConfigOpt = None,
@@ -899,11 +917,34 @@ def inspect_config_drift(
             typer.echo(render_comparison(semantic))
 
 
-@inspect_app.command("dataset")
-def inspect_dataset(path: Path, fmt: OutputFormat = "text") -> None:
-    """Summarize canonical dataset manifests and verify hashes."""
+@inspect_app.command(
+    "dataset", context_settings=HYDRA_CONTEXT_SETTINGS, options_metavar="[OPTIONS] [CONFIG_OR_PRODUCT] [OVERRIDE]..."
+)
+def inspect_dataset(
+    ctx: typer.Context,
+    config: ConfigOpt = None,
+    resolved: ResolvedOpt = None,
+    config_dir: ConfigDirsOpt = None,
+    fmt: OutputFormat = "text",
+) -> None:
+    """Summarize a prepared dataset selected by [CONFIG] or a positional product directory."""
     with _refusal_context(fmt):
-        _emit(summarize_dataset(path), fmt, "inspect dataset")
+        split = split_dash_rule(ctx.args)
+        if len(split.positionals) == 1 and Path(split.positionals[0]).is_dir():
+            if config or resolved or config_dir or split.overrides:
+                raise RefusalError("a dataset directory cannot be combined with config options or overrides")
+            root = Path(split.positionals[0])
+        else:
+            cmd = COMMAND_REGISTRY.get("train")
+            source, ref = _inspect_source(split.positionals, config, resolved, config_dir, cmd)
+            _, result, _ = resolve_sati_config(
+                command=cmd, source=source, reference=ref,
+                extra_dirs=config_dir or (), overrides=split.overrides,
+            )
+            root = result.config.data.prepared.uri
+            if root is None:
+                raise RefusalError("data.prepared.uri was not resolved")
+        _emit(summarize_dataset(root), fmt, "inspect dataset")
 
 
 @inspect_app.command("slices")

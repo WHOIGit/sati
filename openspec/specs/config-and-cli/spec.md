@@ -172,11 +172,15 @@ unique matches.
   `--fork-from` for forking
 
 ### Requirement: sati init config materialization
-`sati init` SHALL materialize packaged configuration files via
+`sati init [PROJECT_DIR]` SHALL materialize under `PROJECT_DIR/configs` (default project: current directory) with mutually exclusive `--minimal`, `--all`, and `--from` modes via
 `honbu.materialize` (excluding `AGENTS.md` and Python plumbing), supporting
 `minimal` (default: `config.yaml` closure plus verbatim `rendering/style.toml`),
 `--all`, `--from <file>` transitive closure pulling, `--clobber`, and
 `--dry-run`.
+
+#### Scenario: Named project
+- **WHEN** an operator runs `sati init survey --minimal`
+- **THEN** the starter files are created under `survey/configs`
 
 #### Scenario: Fresh project default minimal scope
 - **WHEN** `sati init` runs in an empty directory
@@ -201,6 +205,13 @@ the composed semantic diff for `config.yaml` or `[CONFIG]`.
   `./configs/slicing/default.yaml` and runs `sati inspect config-drift`
 - **THEN** the edited files appear under `modified` and any composed YAML
   differences appear in the semantic diff
+
+### Requirement: Dataset inspection operands
+`sati inspect dataset` SHALL read canonical manifests from a positional product directory or from the product selected by the standard positional config, exact config, default or resolved source.
+
+#### Scenario: Config-selected prepared dataset
+- **WHEN** a prepared product is selected through an authored training config
+- **THEN** inspection reports the same counts and hashes as inspection of the product directory
 
 ### Requirement: Unified refusal handling and exit code
 All CLI commands SHALL translate `SatiError(HonbuError)` and Honbu refusal

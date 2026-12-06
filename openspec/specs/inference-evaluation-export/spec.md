@@ -164,6 +164,10 @@ and write the model and portable `inference_config.yaml` under `models/` in
 checkpoint contract and emit a warning naming any ignored geometry override
 fields.
 
+#### Scenario: Native exporter writes beside its input
+- **WHEN** the backend creates intermediates and a model beside the staged checkpoint
+- **THEN** all those writes stay within the selected models leaf and a same-stem file beside the source checkpoint keeps its original contents
+
 #### Scenario: Two export formats
 - **WHEN** one run or checkpoint is exported to two formats (e.g. `onnx` and
   `torchscript`)
@@ -177,14 +181,7 @@ fields.
   command warns that the override was not applied
 
 ### Requirement: Model export sidecar
-The sidecar SHALL contain the complete portable contract plus format, artifact
-filename, source checkpoint hash, and exported model hash.
-
-Exported models SHALL support single files and directories. The model hash SHALL
-hash a versioned canonical source containing either the file's byte hash or a
-recursively collected list of POSIX relative file paths and byte hashes sorted
-by path. Root names, timestamps, permissions, and empty directories SHALL be
-excluded. The sidecar and run manifest SHALL record the same model hash.
+The sidecar SHALL contain the portable contract, format, artifact filename, checkpoint hash and the manifest's model hash. The versioned model hash source SHALL include the file byte hash for a single file, or all recursive POSIX relative file paths and byte hashes sorted by path for a directory. It SHALL exclude root names, timestamps, permissions and empty directories.
 
 #### Scenario: Directory model export
 - **WHEN** a backend exports a directory containing multiple model files

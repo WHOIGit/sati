@@ -39,7 +39,10 @@ from sati.project import COMMAND_REGISTRY, PREPARE, SATI_PROJECT
 
 PREPARED_REQUIRED_FILES = (
     Path("manifests/_metadata.json"),
+    Path("manifests/fullframes.parquet"),
+    Path("manifests/annotations.parquet"),
     Path("manifests/slices.parquet"),
+    Path("manifests/slice_annotations.parquet"),
     Path("yolo/data.yaml"),
     Path("config/resolved.yaml"),
 )
@@ -178,8 +181,14 @@ def pre_resolve_prepared_identity(
     preserving ``resolve_mapping["slicing"]`` at its runtime value.
     """
     base = (cwd or Path.cwd()).resolve()
+    prepared = {}
     if replay:
-        prepared = composed.get("data", {}).get("prepared", {}) if isinstance(composed, Mapping) else {}
+        section = composed.get("data")
+        if isinstance(section, Mapping) and isinstance(section.get("prepared"), Mapping):
+            prepared = section["prepared"]
+    # A pure planner may stage a training bundle before the dataset is available.
+    # Resolve the missing product once at worker startup from the child's final inputs.
+    if replay and (command.slug != "train" or prepared.get("uri") is not None):
         return (
             dict(composed),
             PreparedIdentity(
@@ -190,7 +199,8 @@ def pre_resolve_prepared_identity(
             False,
         )
 
-    check_authored_invariants(composed, command)
+    if not replay:
+        check_authored_invariants(composed, command)
 
     if command.slug not in {"prepare", "train", "eval"}:
         return dict(composed), PreparedIdentity(), False
@@ -283,9 +293,15 @@ def pre_resolve_prepared_identity(
     ) = dataset_identity_sources(dataset, probe_for_identity)
     populated = deepcopy(dict(composed))
     prepared_section = populated.setdefault("data", {}).setdefault("prepared", {})
-    prepared_section["dataset_hash"] = logical_hash
-    prepared_section["prepared_dataset_hash"] = prepared_hash
-    prepared_section["prepared_dataset_id"] = prepared_id
+    computed = {
+        "dataset_hash": logical_hash,
+        "prepared_dataset_hash": prepared_hash,
+        "prepared_dataset_id": prepared_id,
+    }
+    for key, value in computed.items():
+        if replay and prepared_section.get(key) not in (None, value):
+            raise RefusalError(f"training replay disagrees with recorded {key}")
+    prepared_section.update(computed)
     prepare_mapping = populated
     if slicing_override is not None:
         prepare_mapping = deepcopy(populated)
@@ -339,6 +355,35 @@ def prepared_product_reusable(target: Path, expected_prepared_hash: str | None) 
     return all((target / rel).is_file() for rel in PREPARED_REQUIRED_FILES)
 
 
+def training_replay_mapping(loaded: LoadedConfig, reference: Path | str | None) -> dict[str, Any]:
+    """Rebase the active output tree when a bundled training run is replayed."""
+    if not loaded.replay or loaded.prior_run is None or reference is None:
+        return loaded.composed
+    ref = Path(reference).resolve()
+    target = loaded.prior_run
+    if ref.is_file() and not ref.is_relative_to(target / "config"):
+        return loaded.composed  # A loose worker YAML retains its configured target.
+    mapping = deepcopy(loaded.composed)
+    block = mapping.get("training_outputs")
+    if not isinstance(block, dict) or not block.get("dir") or not mapping.get("output_root"):
+        return mapping
+    old = Path(block["dir"])
+    root = Path(mapping["output_root"])
+    old_target = (root / old).resolve()
+    if old_target == target:
+        return mapping
+    for leaf in block.values():
+        if isinstance(leaf, dict) and leaf.get("dir"):
+            path = Path(leaf["dir"])
+            if path.is_absolute() and path.is_relative_to(old_target):
+                leaf["dir"] = str(target / path.relative_to(old_target))
+    block["dir"] = str(target)
+    if not target.is_relative_to(root.resolve()):
+        # Limit resumed step cleanup to this run when it has left the original root.
+        mapping["output_root"] = str(target)
+    return mapping
+
+
 def resolve_sati_config(
     *,
     command: CommandSpec,
@@ -360,13 +405,14 @@ def resolve_sati_config(
         command=command,
         cwd=cwd,
     )
+    mapping = training_replay_mapping(loaded, reference) if command.slug == "train" else loaded.composed
     if (
         not for_inspection
         and command.mode == "produce"
         and command.slug in {"prepare", "train", "eval"}
     ):
         resolve_mapping, identity, injected = pre_resolve_prepared_identity(
-            loaded.composed,
+            mapping,
             command=command,
             cwd=cwd,
             replay=loaded.replay,
@@ -383,7 +429,7 @@ def resolve_sati_config(
         return loaded, res, identity
 
     res = honbu_resolve(
-        loaded.composed,
+        mapping,
         command=command,
         project=SATI_PROJECT,
         cwd=cwd,

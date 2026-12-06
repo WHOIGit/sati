@@ -12,7 +12,7 @@ import cv2
 import numpy as np
 import pytest
 import yaml
-from honbu.flow import Manifest, open_run
+from honbu.flow import Manifest, initialize_run, open_run
 from typer.testing import CliRunner
 
 from sati.backends import BackendTrainingArtifacts, UltralyticsBackend
@@ -305,13 +305,14 @@ def test_execute_train_canonicalizes_artifacts(tmp_path, monkeypatch, figures_en
     assert native == cfg.training_outputs.dir / "backend" / "ultralytics"
 
 
-def test_ultralytics_backend_train_kwargs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("rate", [0.01, 0.001])
+def test_ultralytics_backend_train_kwargs(tmp_path, monkeypatch, rate):
     captured = {}
     cfg = _cfg(
         tmp_path,
         [
             "training.epochs=3",
-            "training.lr=0.01",
+            f"training.lr={rate}",
             "training.device=cpu",
             "training.yolo_augment.fliplr=0.5",
         ],
@@ -331,8 +332,15 @@ def test_ultralytics_backend_train_kwargs(tmp_path, monkeypatch):
             (weights / "last.pt").write_bytes(b"last")
 
     monkeypatch.setattr(UltralyticsBackend, "_yolo", staticmethod(FakeYolo))
-    artifacts = UltralyticsBackend().train(tmp_path / "data.yaml", cfg)
-    assert captured["ref"] == "yolo26n.pt"
+    resume_from = tmp_path / "last.pt" if rate == 0.001 else None
+    artifacts = UltralyticsBackend().train(tmp_path / "data.yaml", cfg, resume_from=resume_from)
+    if resume_from:
+        assert captured["ref"] == str(resume_from)
+        assert captured["kwargs"]["save_dir"] == str(cfg.training_outputs.backend.dir / "ultralytics")
+    else:
+        assert captured["ref"] == "yolo26n.pt"
+    assert captured["kwargs"]["optimizer"] == "AdamW"
+    assert captured["kwargs"]["lr0"] == rate
     assert captured["kwargs"]["seed"] == cfg.runtime.seed
     assert captured["kwargs"]["project"] == str(cfg.training_outputs.backend.dir)
     assert captured["kwargs"]["name"] == "ultralytics"
@@ -410,6 +418,14 @@ def test_cli_prepare_end_to_end_reuse_and_clobber(tmp_path, monkeypatch):
     assert second.exit_code == 0, second.output
     assert "reused" in second.output
     assert len(Manifest.load(root).data["invocations"]) == 1
+
+    for table in ("fullframes", "annotations", "slices", "slice_annotations"):
+        path = root / "manifests" / f"{table}.parquet"
+        hidden = path.with_suffix(".missing")
+        path.rename(hidden)
+        refused = CliRunner().invoke(app, args)
+        assert refused.exit_code == 1
+        hidden.rename(path)
 
     # Corrupting manifest state to incomplete refuses without --clobber
     raw_manifest = json.loads((root / "manifest.json").read_text())
@@ -543,3 +559,42 @@ def test_ultralytics_coordinate_tripwire():
     for detection in detections:
         x1, y1, x2, y2 = detection.bbox_xyxy
         assert 0 <= x1 <= x2 <= 640 and 0 <= y1 <= y2 <= 640
+
+
+def test_staged_training_children_replay_selected_products_after_move(tmp_path, monkeypatch):
+    _tiny_coco(tmp_path)
+    fake = FakeBackend()
+    monkeypatch.setattr("sati.train.UltralyticsBackend", lambda: fake)
+    monkeypatch.setattr("sati.train.finalize_checkpoint", _fake_finalize)
+    for size in (64, 96):
+        overrides = [
+            f"data.source.uri={tmp_path}/anns.json",
+            f"prepared_cache_root={tmp_path}/cache",
+            f"slicing.nominal_slice_size={size}",
+            "slicing.size_gate_px=4",
+            f"output_root={tmp_path}/runs",
+            f"training_outputs.dir_template=child-{size}",
+        ]
+        result = CliRunner().invoke(app, ["prepare", *overrides])
+        assert result.exit_code == 0, result.output
+        loaded, res, _ = resolve_configuration(overrides, for_inspection=True)
+        assert res.config.data.prepared.uri is None
+        initialize_run(res, composed=loaded.composed, project=SATI_PROJECT)
+        moved = tmp_path / f"relocated-{size}"
+        if size == 64:
+            res.target.rename(moved)
+            ref = moved
+        else:
+            shutil.copytree(res.target, moved)
+            ref = moved / "config" / "resolved.yaml"
+        monkeypatch.chdir(tmp_path)
+        result = CliRunner().invoke(app, ["train", "--resolved", str(ref), "--resume"])
+        assert result.exit_code == 0, result.output
+        assert Manifest.load(moved).state == "completed"
+        if size == 64:
+            assert not res.target.exists()
+        else:
+            assert Manifest.load(res.target).state == "initialized"
+    data_yamls = {call[1] for call in fake.calls}
+    assert len(data_yamls) == 2
+    assert all(path.is_relative_to(tmp_path / "cache") for path in data_yamls)

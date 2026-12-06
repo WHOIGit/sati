@@ -51,6 +51,8 @@ class ExportBackend:
 def test_execute_export_and_portable_sidecar(tmp_path):
     checkpoint = tmp_path / "best.pt"
     checkpoint.write_bytes(b"checkpoint")
+    sibling = checkpoint.with_suffix(".onnx")
+    sibling.write_bytes(b"existing")
     cfg = _cfg(tmp_path)
     contract = build_inference_contract(cfg, class_mapping={0: "ring", 1: "spiral"})
     artifact, sidecar = execute_export(
@@ -60,6 +62,8 @@ def test_execute_export_and_portable_sidecar(tmp_path):
         backend=ExportBackend(),
         contract=contract,
     )
+    assert sibling.read_bytes() == b"existing"
+    assert artifact.read_bytes() == b"exported-onnx"
     assert artifact.parent == cfg.export_outputs.models.dir
     spec = yaml.safe_load(sidecar.read_text())
     assert spec["class_mapping"] == {"0": "ring", "1": "spiral"}

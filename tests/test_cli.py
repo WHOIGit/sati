@@ -248,7 +248,7 @@ class _FakeCliBackend:
     def export(self, checkpoint, *, fmt, imgsz):
         self.exported.append((Path(checkpoint), fmt))
         ext = "torchscript" if fmt == "torchscript" else fmt
-        out = self.tmp_path / f"native_{fmt}.{ext}"
+        out = Path(checkpoint).parent / f"native_{fmt}.{ext}"
         out.write_bytes(f"exported-{fmt}-bytes".encode())
         return out
 
@@ -563,14 +563,14 @@ def test_sati_init_minimal_all_dry_run_clobber_and_from(tmp_path):
     dest = tmp_path / "configs"
 
     # --dry-run writes nothing
-    dry = runner.invoke(app, ["init", "--dest", str(dest), "--dry-run"])
+    dry = runner.invoke(app, ["init", str(tmp_path), "--dry-run"])
     assert dry.exit_code == 0, dry.output
     assert not dest.exists()
     assert "config.yaml" in dry.output
     assert "rendering/style.toml" in dry.output
 
     # Default minimal scope materializes config closure + rendering/style.toml, excludes AGENTS.md
-    minimal = runner.invoke(app, ["init", "--dest", str(dest)])
+    minimal = runner.invoke(app, ["init", str(tmp_path), "--minimal"])
     assert minimal.exit_code == 0, minimal.output
     assert (dest / "config.yaml").is_file()
     assert (dest / "base" / "default.yaml").is_file()
@@ -584,10 +584,10 @@ def test_sati_init_minimal_all_dry_run_clobber_and_from(tmp_path):
     style_path = dest / "rendering" / "style.toml"
     original_style = style_path.read_text()
     style_path.write_text("# custom edit\n" + original_style)
-    rerun = runner.invoke(app, ["init", "--dest", str(dest)])
+    rerun = runner.invoke(app, ["init", str(tmp_path)])
     assert rerun.exit_code == 0, rerun.output
     assert style_path.read_text().startswith("# custom edit\n")
-    clobbered = runner.invoke(app, ["init", "--dest", str(dest), "--clobber"])
+    clobbered = runner.invoke(app, ["init", str(tmp_path), "--clobber"])
     assert clobbered.exit_code == 0, clobbered.output
     assert style_path.read_text() == original_style
 
@@ -612,13 +612,13 @@ def test_sati_init_minimal_all_dry_run_clobber_and_from(tmp_path):
             sort_keys=False,
         )
     )
-    from_res = runner.invoke(app, ["init", "--dest", str(dest), "--from", str(edited)])
+    from_res = runner.invoke(app, ["init", str(tmp_path), "--from", str(edited)])
     assert from_res.exit_code == 0, from_res.output
     assert (dest / "data" / "yolo.yaml").is_file()
 
     # --all materializes the entire packaged defaults tree except AGENTS.md / __init__.py
-    dest_all = tmp_path / "configs_all"
-    all_res = runner.invoke(app, ["init", "--all", "--dest", str(dest_all)])
+    dest_all = tmp_path / "another" / "configs"
+    all_res = runner.invoke(app, ["init", "--all", str(dest_all.parent)])
     assert all_res.exit_code == 0, all_res.output
     assert (dest_all / "data" / "yolo.yaml").is_file()
     assert (dest_all / "data" / "coco.yaml").is_file()
@@ -955,6 +955,10 @@ def test_cli_schema_validation_errors_exit_cleanly_with_code_1(tmp_path):
     dummy_ckpt.write_bytes(b"ckpt")
     dummy_img = tmp_path / "img.png"
     cv2.imwrite(str(dummy_img), np.zeros((64, 64, 3), np.uint8))
+
+    invalid = runner.invoke(app, ["inspect", "config", "--format", "json", "training.epochs=0"])
+    assert invalid.exit_code == 1
+    assert "training.epochs" in json.loads(invalid.output)["error"]
 
     cases = [
         (["prepare", "model.num_classes=0"], "num_classes"),

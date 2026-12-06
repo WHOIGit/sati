@@ -59,7 +59,7 @@ from sati.config_loader import (
     pre_resolve_prepared_identity,
     prepared_product_reusable,
 )
-from sati.config_loader.conductor import _format_validation_error, _validate_probe
+from sati.config_loader.conductor import _format_validation_error, _validate_probe, training_replay_mapping
 from sati.config_schemas import CommandName, SlicingConfig
 from sati.hashing import PREPROCESSING_HASH_VERSION, prepared_dataset_id
 from sati.project import (
@@ -425,14 +425,16 @@ def _complete_prepared_hashes(
 
 @app.command("init")
 def init_cmd(
+    project_dir: Annotated[
+        Path, typer.Argument(help="Project directory. Files are written under PROJECT_DIR/configs.")
+    ] = Path("."),
+    minimal: Annotated[
+        bool, typer.Option("--minimal", help="Materialize the starter closure (default).")
+    ] = False,
     all_files: Annotated[
         bool,
         typer.Option("--all", help="Materialize all packaged config defaults and rendering/style.toml."),
     ] = False,
-    scope: Annotated[
-        list[str] | None,
-        typer.Option("--scope", help="Materialization scope(s) to include (repeatable)."),
-    ] = None,
     from_file: Annotated[
         Path | None,
         typer.Option(
@@ -443,10 +445,6 @@ def init_cmd(
             ),
         ),
     ] = None,
-    destination: Annotated[
-        Path,
-        typer.Option("--dest", "--destination", help="Target local config directory."),
-    ] = Path("configs"),
     clobber: Annotated[
         bool,
         clobber_option(help="Overwrite existing local config files."),
@@ -458,11 +456,17 @@ def init_cmd(
 ) -> None:
     """Materialize packaged SATI configuration defaults and rendering/style.toml."""
     with exit_on_refusal(prog="sati"):
-        selected = list(scope or ())
-        if all_files and "all" not in selected:
-            selected.append("all")
+        if sum((minimal, all_files, from_file is not None)) > 1:
+            raise RefusalError("--minimal, --all and --from are mutually exclusive")
+        if project_dir.exists() and not project_dir.is_dir():
+            raise RefusalError(f"project directory is a file: {project_dir}")
+        destination = project_dir.resolve() / "configs"
+        selected = ["all"] if all_files else []
         all_scopes: dict[str, MaterializationScope] = dict(MATERIALIZATION_SCOPES)
         if from_file is not None:
+            from_file = from_file.resolve()
+            if not from_file.is_file():
+                raise RefusalError(f"configuration file does not exist: {from_file}")
             from_name = "--from"
             all_scopes[from_name] = MaterializationScope(
                 from_name,
@@ -477,13 +481,16 @@ def init_cmd(
             selected=tuple(selected),
             defaults=("minimal",),
             overwrite=clobber,
+            cwd=project_dir.resolve(),
         )
         if not dry_run:
             apply_materialization(plan)
         typer.echo(render_plan(plan))
 
 
-@app.command("prepare", context_settings=HYDRA_CONTEXT_SETTINGS)
+@app.command(
+    "prepare", context_settings=HYDRA_CONTEXT_SETTINGS, options_metavar="[OPTIONS] [CONFIG] [OVERRIDE]..."
+)
 def prepare(
     ctx: typer.Context,
     config: ConfigOpt = None,
@@ -491,7 +498,7 @@ def prepare(
     config_dir: ConfigDirsOpt = None,
     clobber: ClobberOpt = False,
 ) -> None:
-    """Ingest raw COCO/YOLO data and build a reusable prepared product."""
+    """Prepare [CONFIG] from raw COCO/YOLO data and build a reusable prepared product."""
     from sati.materialize import execute_prepare
 
     with exit_on_refusal(prog="sati"):
@@ -566,7 +573,9 @@ def prepare(
         console.print(table)
 
 
-@app.command("convert", context_settings=HYDRA_CONTEXT_SETTINGS)
+@app.command(
+    "convert", context_settings=HYDRA_CONTEXT_SETTINGS, options_metavar="[OPTIONS] [CONFIG] [OVERRIDE]..."
+)
 def convert(
     ctx: typer.Context,
     output: Annotated[
@@ -579,7 +588,7 @@ def convert(
     clobber: ClobberOpt = False,
     to: Annotated[str, typer.Option("--to", help="manifests | coco | yolo")] = "manifests",
 ) -> None:
-    """Convert COCO/YOLO/manifests without slicing."""
+    """Convert [CONFIG] between COCO, YOLO and manifests without slicing."""
     from sati.convert import _find_manifests_dir, execute_convert
 
     with exit_on_refusal(prog="sati"):
@@ -671,7 +680,9 @@ def convert(
         console.print(f"converted: {converted}")
 
 
-@app.command("train", context_settings=HYDRA_CONTEXT_SETTINGS)
+@app.command(
+    "train", context_settings=HYDRA_CONTEXT_SETTINGS, options_metavar="[OPTIONS] [CONFIG] [OVERRIDE]..."
+)
 def train(
     ctx: typer.Context,
     config: ConfigOpt = None,
@@ -682,7 +693,7 @@ def train(
     clobber: ClobberOpt = False,
     resume: ResumeOpt = False,
 ) -> None:
-    """Train stock Ultralytics over a SATI-prepared product."""
+    """Train [CONFIG] with Hydra overrides, e.g. sati train baseline training.epochs=10."""
     from sati.train import execute_train_run
 
     with exit_on_refusal(prog="sati"):
@@ -736,7 +747,7 @@ def train(
                     weights_section["source"] = "checkpoint"
 
         resolve_mapping, _, injected = pre_resolve_prepared_identity(
-            composed,
+            training_replay_mapping(loaded, ref) if loaded.replay else composed,
             command=TRAIN,
             replay=loaded.replay,
         )
@@ -781,7 +792,9 @@ def train(
         console.print(f"checkpoint_hash: {digest}")
 
 
-@app.command("eval", context_settings=HYDRA_CONTEXT_SETTINGS)
+@app.command(
+    "eval", context_settings=HYDRA_CONTEXT_SETTINGS, options_metavar="[OPTIONS] [RUN_DIR] [OVERRIDE]..."
+)
 def eval_cmd(
     ctx: typer.Context,
     checkpoint: Annotated[
@@ -1002,7 +1015,9 @@ def eval_cmd(
         console.print(table)
 
 
-@app.command("infer", context_settings=HYDRA_CONTEXT_SETTINGS)
+@app.command(
+    "infer", context_settings=HYDRA_CONTEXT_SETTINGS, options_metavar="[OPTIONS] [RUN_DIR] [OVERRIDE]..."
+)
 def infer(
     ctx: typer.Context,
     input_path: Annotated[Path, typer.Option("--input", exists=True)],
@@ -1156,7 +1171,9 @@ def infer(
         console.print(f"results: {results}")
 
 
-@app.command("export", context_settings=HYDRA_CONTEXT_SETTINGS)
+@app.command(
+    "export", context_settings=HYDRA_CONTEXT_SETTINGS, options_metavar="[OPTIONS] [RUN_DIR] [OVERRIDE]..."
+)
 def export(
     ctx: typer.Context,
     checkpoint: Annotated[

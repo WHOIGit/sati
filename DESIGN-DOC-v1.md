@@ -89,8 +89,8 @@ the schema wins.
   plus local authored roots under `./configs` (for example `configs/experiment/...`). Authored
   experiment files are **full config roots** (`# @package _global_` with their own defaults list),
   selected via positional `[CONFIG]` or `-c`/`--config`; without a selector the packaged
-  `config.yaml` remains a runnable starter root. Run `sati init` to materialize editable local
-  copies (including `rendering/style.toml`) into `./configs`.
+  `config.yaml` remains a runnable starter root. Run `sati init [PROJECT_DIR] [--minimal]` to materialize editable local
+  copies (including `rendering/style.toml`) into `PROJECT_DIR/configs`. The default project is the current directory.
 - **Exclusive config roots.** Use positional `[CONFIG]`, `-c`/`--config <path>`, `--resolved
   <run_dir_or_yaml>`, or `--fork-from <run_dir>` (on `train`); never combine them.
 - **Authored vs. resolved.** Resolution is command-aware and side-effect-free via Honbu. After
@@ -422,7 +422,7 @@ and accepts `--format text|json`.
 | `inspect config [CONFIG\|-c …\|--resolved …]` | authored/composed/resolved config | validation, derived values, IDs, hashes, active output, and resolved tree |
 | `inspect config-compare LEFT RIGHT [MORE…]` | two or more configs/run dirs/`@default`/`@packaged` | N-way differences at `--level literal\|authored\|behavioral\|by_hash` |
 | `inspect config-drift [CONFIG]` | `./configs` vs packaged defaults | file-level drift (including `rendering/style.toml`) and semantic config diff |
-| `inspect dataset <root>` | `fullframes` + `annotations` | frame & annotation counts, per-split counts, class map, per-class instance counts, image-dimension and box-size distributions, count of zero-annotation frames |
+| `inspect dataset [CONFIG or product directory]` | `fullframes` + `annotations` | frame & annotation counts, per-split counts, class map, per-class instance counts, image-dimension and box-size distributions, count of zero-annotation frames |
 | `inspect slices <root>` | `slices` + `slice_annotations` | per-level slice & object counts, `dropped_by_size_gate` / `dropped_by_min_area_ratio` tallies, stretched-axis frequency, on-disk size of the materialized YOLO tree, and a spot-check that every `slice_uri` resolves |
 | `inspect results <path>` | table + `_metadata.json` + `manifest.json` | `record_type` row breakdown, `run_id`s and hash families present, sidecar validation (schema_version, **each hash re-verified against its paired `*_source`**), scored metrics, and Honbu lifecycle state |
 | `inspect checkpoint <path_or_run_dir>` | `.pt` metadata, training run dir, or export dir | portable contract and byte identities without loading tensor/model payloads |
@@ -603,10 +603,10 @@ reproduce those same values, so pinning them changes no behavior; it removes the
 exposure and makes the values adjustable. **They are deliberately outside the hash family
 — see §4.7.**
 
-**Implemented (2026-07-03):** ultralytics pinned `>=8.3,<9` in `pyproject.toml`; the
-tripwire test (`test_ultralytics_coordinate_tripwire`, run with `SATI_RUN_TRIPWIRE=1`)
-asserts predictions on a nominal-size slice come back in-bounds of the slice's own pixel
-grid with no letterbox. Verified against ultralytics 8.4.86 + yolo26n.pt.
+SATI supports Ultralytics `>=8.4.102,<9`. In this range SATI uses the native
+`save_dir` resume override to anchor checkpoints and metrics to a relocated run.
+The coordinate tripwire (`test_ultralytics_coordinate_tripwire`, enabled by
+`SATI_RUN_TRIPWIRE=1`) checks that predictions stay within the nominal slice pixel grid.
 
 ---
 
@@ -634,6 +634,8 @@ Deliberately absent in v1: per-level sampling weights and `negative_sample_ratio
 levels contribute few slices, so large-object scales may be under-represented — watch the
 per-level counts `prepare` logs and the per-level eval breakdown (§11) to see whether v2's
 sampling knobs are needed for your data.
+
+An explicit `training.lr` selects AdamW and sets `lr0`; a null rate leaves optimizer selection to Ultralytics. While fitting, SATI publishes completed epochs and best tile-validation metrics from the native CSV.
 
 Training-time augmentation is **deactivated by default** so a run is deterministic unless
 augmentation is explicitly requested.

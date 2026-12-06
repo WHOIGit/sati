@@ -91,6 +91,10 @@ the command's declared write scope strictly within its containment root.
 Honbu `load_config("resolved", ...)`; branching with a fresh run directory
 SHALL use `--fork-from` or `-c <run>/config/composed.yaml`.
 
+#### Scenario: Relocated worker
+- **WHEN** a training bundle is moved and resumed through its current directory or bundled resolved YAML
+- **THEN** training writes to the supplied bundle and rebases contained output leaves
+
 #### Scenario: Replay path
 - **WHEN** training resumes via `sati train --resolved <run_dir> --resume`
 - **THEN** it targets the same run directory and preserves recorded identities

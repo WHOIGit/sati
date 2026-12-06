@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import yaml
 
@@ -53,11 +54,16 @@ def execute_export(
         raise IngestError("export_outputs.models.dir was not resolved")
     contract = contract or extract_inference_contract(checkpoint)
     backend = backend or UltralyticsBackend()
-    native_artifact = backend.export(checkpoint, fmt=fmt, imgsz=cfg.model.imgsz)
-    cfg.export_outputs.models.dir.mkdir(parents=True, exist_ok=True)
-    artifact = cfg.export_outputs.models.dir / native_artifact.name
-    if native_artifact.resolve() != artifact.resolve():
-        shutil.move(str(native_artifact), artifact)
+    models_dir = cfg.export_outputs.models.dir
+    models_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=models_dir) as workspace:
+        staged = Path(workspace) / checkpoint.name
+        shutil.copyfile(checkpoint, staged)
+        native_artifact = backend.export(staged, fmt=fmt, imgsz=cfg.model.imgsz)
+        if not native_artifact.resolve().is_relative_to(staged.parent.resolve()):
+            raise IngestError(f"backend returned an export outside its workspace: {native_artifact}")
+        artifact = models_dir / native_artifact.name
+        native_artifact.rename(artifact)
     sidecar = write_inference_config(
         contract,
         checkpoint=checkpoint,

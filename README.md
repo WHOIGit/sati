@@ -20,6 +20,8 @@ overrides under `./configs/` with `sati init`:
 ```bash
 # Materialize the starter config tree (plus rendering/style.toml) into ./configs/.
 sati init
+# Initialize another project under ./survey/configs/.
+sati init survey --minimal
 
 # Prepare the reusable dataset product named by a config (positional [CONFIG] or -c/--config).
 sati prepare experiment/v1/manual/baseline
@@ -43,6 +45,7 @@ sati infer --checkpoint runs/.../checkpoints/best.abc123.pt --input ./new-images
 sati export --checkpoint runs/.../checkpoints/best.abc123.pt --format onnx
 
 # Read-only introspection:
+sati inspect dataset my_experiment
 sati inspect checkpoint runs/.../my_run
 sati inspect config-drift
 sati inspect config-compare @packaged @default --level by_hash --command train
@@ -78,6 +81,8 @@ config/
 Augmenting invocations (`eval`, `infer`, `export` against `[RUN_DIR]`) leave
 the parent run's `state` and index-1 `config/resolved.yaml` intact, writing
 new configurations under `config/<N>/` when needed.
+
+An explicit `training.lr` selects AdamW and sets its base learning rate. A null rate uses Ultralytics optimizer selection. During fitting, the manifest publishes the latest completed epoch and best tile-validation metrics from the native epoch log.
 
 Training additionally exposes stable `checkpoints/`, `metrics/metrics.csv`,
 and optional `figures/ultralytics/`; native Ultralytics output is isolated
