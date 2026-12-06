@@ -159,11 +159,11 @@ def test_seam_narrower_than_min_covis_dim_cannot_supply_an_edge():
 
 
 def _same_slice_conflict(plan):
-    # A1/A2 share slice 0 at IoU 0.667 (< 0.70); B in slice 1 matches both at 0.818.
+    # A1/A2 share slice 0 at IoU 0.538 (< 0.60); B in slice 1 matches both at 0.739.
     return [
         pred(plan, 0, (470, 100, 480, 110), 0.9),
-        pred(plan, 0, (472, 100, 482, 110), 0.8),
-        pred(plan, 1, (471, 100, 481, 110), 0.7),
+        pred(plan, 0, (473, 100, 483, 110), 0.8),
+        pred(plan, 1, (471.5, 100, 481.5, 110), 0.7),
     ]
 
 
@@ -278,11 +278,11 @@ def test_exclusivity_keeps_two_whole_detections_of_one_level_apart():
 
 
 def _diagonal(plan, *, small=True):
-    # Coarse whole diagonal object; tile 0 sees its steep tip (cut on the right);
+    # Coarse whole diagonal object; tile 0 sees its steep tip (cut on the right, covis IoU 0.30 < 0.35);
     # a separate small box sits beside the seam inside the coarse box.
     preds = [
         pred(plan, 2, (300, 100, 700, 300), 0.7, 0),
-        pred(plan, 0, (300, 220, 512, 300), 0.8, 0),
+        pred(plan, 0, (300, 240, 512, 300), 0.8, 0),
     ]
     if small:
         preds.append(pred(plan, 0, (470, 105, 500, 140), 0.6, 1))
@@ -537,7 +537,7 @@ def test_resolution_weighting_switch():
     (weighted,) = run(preds, plan).final_detections
     (flat,) = run(preds, plan, rec(cross_level__enable_resolution_weighting=False)).final_detections
     assert abs(flat.bbox_fullres_xyxy[0] - 105.0) < 1e-6
-    assert 100.0 < weighted.bbox_fullres_xyxy[0] < 103.0  # fine level weighs ~4x
+    assert 100.0 < weighted.bbox_fullres_xyxy[0] < 104.5  # fine level weighs ~sqrt(2)x at power=0.5
 
 
 def test_class_aware_cross_stage_only():
@@ -599,10 +599,10 @@ def test_cut_only_perpendicular_mode():
     a = obs(0, (40, 10, 100, 60), score=0.5, window=window)
     b = obs(1, (50, 20, 100, 70), score=0.5, window=window)
     assert a.seam_cut[2] and b.seam_cut[2]
-    fused = _resolve_box([a, b], IntraLevelConfig(), cross=False)
-    assert approx_box(fused[1:2] + fused[3:4], (15.0, 65.0))
-    outer = _resolve_box([a, b], IntraLevelConfig(cut_only_perp_mode="envelope"), cross=False)
+    outer = _resolve_box([a, b], IntraLevelConfig(), cross=False)
     assert approx_box(outer[1:2] + outer[3:4], (10.0, 70.0))
+    fused = _resolve_box([a, b], IntraLevelConfig(cut_only_perp_mode="fuse_uncut"), cross=False)
+    assert approx_box(fused[1:2] + fused[3:4], (15.0, 65.0))
 
 
 def test_class_voting_modes():

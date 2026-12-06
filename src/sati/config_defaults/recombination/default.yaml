@@ -16,7 +16,7 @@ intra_level:
   enable_whole_geometry_preference: true
   enable_class_voting: true
   enable_score_aggregation: true
-  same_slice_iou_threshold: 0.70
+  same_slice_iou_threshold: 0.60
   covis_iou_threshold: 0.50
   min_covis_dim_px: 3.0
   seam_tolerance:
@@ -28,7 +28,7 @@ intra_level:
   corner_min_1d_iou: 0.45
   verify_covis_iou: 0.40
   edge_fusion_mode: weighted_mean
-  cut_only_perp_mode: fuse_uncut
+  cut_only_perp_mode: envelope
   class_voting_mode: whole_weighted
   score_aggregation_mode: max_whole_preferred
 cross_level:
@@ -49,7 +49,7 @@ cross_level:
   enable_score_aggregation: true
   enable_unresolved_cut_removal: true
   iou_threshold: 0.45
-  covis_iou_threshold: 0.45
+  covis_iou_threshold: 0.35
   min_covis_dim_px: 3.0
   cut_tolerance_px: 2.5
   seam_tolerance:
@@ -62,9 +62,9 @@ cross_level:
   diagonal_ios_threshold: 0.85
   cut_axis_1d_iou: 0.70
   require_outer_perp_edge: true
-  verify_covis_iou: 0.35
+  verify_covis_iou: 0.30
   edge_fusion_mode: weighted_mean
-  resolution_weight_power: 2.0
+  resolution_weight_power: 0.5
   finest_whole_level_only: false
   class_voting_mode: whole_weighted
   class_resolution_power: 0.0

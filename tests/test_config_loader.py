@@ -388,9 +388,11 @@ def test_recombination_defaults_are_covis_fusion(tmp_path):
     assert (len(switches["intra"]), len(switches["cross"])) == (12, 15)
     assert all(getattr(intra, n) for n in switches["intra"])
     assert all(getattr(cross, n) for n in switches["cross"])
-    assert (intra.covis_iou_threshold, cross.covis_iou_threshold) == (0.50, 0.45)
-    assert (intra.verify_covis_iou, cross.verify_covis_iou) == (0.40, 0.35)
+    assert (intra.covis_iou_threshold, cross.covis_iou_threshold) == (0.50, 0.35)
+    assert (intra.verify_covis_iou, cross.verify_covis_iou) == (0.40, 0.30)
+    assert intra.same_slice_iou_threshold == 0.60 and intra.cut_only_perp_mode == "envelope"
     assert cross.iou_threshold == 0.45 and cross.cut_tolerance_px == 2.5
+    assert cross.resolution_weight_power == 0.5
     assert intra.class_agnostic and cross.class_agnostic
 
 

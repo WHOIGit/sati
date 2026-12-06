@@ -85,10 +85,10 @@ class IntraLevelConfig(_StageCommon):
     enable_same_slice_matching: bool = True
     enable_overlap_matching: bool = True
 
-    same_slice_iou_threshold: float = Field(default=0.70, ge=0.0, le=1.0)
+    same_slice_iou_threshold: float = Field(default=0.60, ge=0.0, le=1.0)
     covis_iou_threshold: float = Field(default=0.50, ge=0.0, le=1.0)
     verify_covis_iou: float = Field(default=0.40, ge=0.0, le=1.0)
-    cut_only_perp_mode: CutOnlyPerpMode = "fuse_uncut"
+    cut_only_perp_mode: CutOnlyPerpMode = "envelope"
 
     @model_validator(mode="after")
     def _active_relations(self) -> "IntraLevelConfig":
@@ -106,13 +106,13 @@ class CrossLevelConfig(_StageCommon):
     enable_unresolved_cut_removal: bool = True
 
     iou_threshold: float = Field(default=0.45, ge=0.0, le=1.0)
-    covis_iou_threshold: float = Field(default=0.45, ge=0.0, le=1.0)
-    verify_covis_iou: float = Field(default=0.35, ge=0.0, le=1.0)
+    covis_iou_threshold: float = Field(default=0.35, ge=0.0, le=1.0)
+    verify_covis_iou: float = Field(default=0.30, ge=0.0, le=1.0)
     cut_tolerance_px: float = Field(default=2.5, ge=0.0)
     diagonal_ios_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
     cut_axis_1d_iou: float = Field(default=0.70, ge=0.0, le=1.0)
     require_outer_perp_edge: bool = True
-    resolution_weight_power: float = Field(default=2.0, ge=0.0)
+    resolution_weight_power: float = Field(default=0.5, ge=0.0)
     class_resolution_power: float = Field(default=0.0, ge=0.0)
     finest_whole_level_only: bool = False
 

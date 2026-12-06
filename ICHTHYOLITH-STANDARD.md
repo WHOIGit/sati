@@ -33,8 +33,14 @@ dataset, copy it to `configs/experiment/v1/<dataset>/` and change `data.source`.
   whole-box preference and edge removal scored best; `covis_fusion` (2026-12)
   replaces it, keeping the same intent: a view seen whole decides geometry, class
   and score over a higher-scoring view cut by another tile's border, and
-  fragments are stitched across tile seams rather than suppressed. Its defaults
-  come from synthetic experiments and still need detector-output evaluation.
+  fragments are stitched across tile seams rather than suppressed. Packaged
+  defaults were empirically verified and tuned on real `best.a5b2fe.pt`
+  predictions across 43 validation frames + 19 unseen Project 21 holdout frames
+  at both 1/3-step and 1/2-step pyramids (`REPORTS/covis-fusion-parameter-search.md`,
+  2026-12-06): `cross_level.resolution_weight_power: 0.5`,
+  `intra_level.cut_only_perp_mode: envelope`,
+  `intra_level.same_slice_iou_threshold: 0.60`, and
+  `cross_level.{covis_iou_threshold: 0.35, verify_covis_iou: 0.30}`.
 - **Edge removal:** removing boxes still on an interior tile edge after merging
   cleared nearly all remaining duplicates at no mAP cost (legacy suppressor).
 
@@ -63,10 +69,6 @@ Long runs: launch detached (`setsid nohup ...`) so they survive session ends.
 
 ## Open items
 
-- Re-evaluate the standard on detector outputs with `covis_fusion` (the legacy
-  intersection-over-smaller absorption of a small object inside a long diagonal
-  box, seen in U1553 95 N1of1, is what its whole-box IoU matching and guarded
-  diagonal absorption address).
 - `sati eval` of an existing checkpoint under a different dataset or slicing
   config needs `data.prepared.uri=<existing prepared dir>`; `prepared_dataset_id`
   follows the dataset and slicing config (not `experiment.name`).
