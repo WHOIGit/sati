@@ -35,7 +35,7 @@ sati train --resolved runs/.../my_run --resume
 # Dual-mode eval / infer / export:
 # 1) Augment an existing training run directory (writes under <run_dir>/{eval,infer,exports}/<name>/):
 sati eval runs/.../my_run
-sati eval runs/.../my_run/config/resolved.yaml --name iou50 recombination.cross_level_threshold=0.5
+sati eval runs/.../my_run/config/resolved.yaml --name no_bridge recombination.cross_level.enable_cut_bridging=false
 sati infer runs/.../my_run --input ./new-images --name survey_a
 sati export runs/.../my_run --format onnx
 

@@ -1,5 +1,8 @@
-# Per-slice NMS applied inside the backend, before recombination sees any box.
-# These reproduce Ultralytics' own defaults, so this group changes no behavior --
-# it makes the values visible and pins them against upstream drift.
+# Per-slice detector policy, applied inside the backend before recombination.
+# confidence_threshold is the inclusive input cutoff (backend conf, raw inputs to
+# both fusion stages, raw overlays) and is hashed for infer/eval. iou and
+# agnostic_nms reproduce Ultralytics' own NMS defaults; they are recorded in
+# resolved configs and excluded from every hash.
+confidence_threshold: 0.05
 iou: 0.7
 agnostic_nms: false

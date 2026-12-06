@@ -12,8 +12,8 @@ Standard for future ichthyolith training and inference runs (Sidney,
 | slicing | 1024 px slices, **10% overlap**, level 1 at **1/3 scale**, then ÷3 per level |
 | labels | min_area_ratio 0.20, size gate 16 px |
 | training | 100 epochs, patience 20, flips 0.5/0.5, HSV 0.01/0.2/0.2 |
-| merging | class-agnostic, intersection-over-smaller 0.8 within and across levels, `prefer_whole_boxes: true` |
-| after merging | **remove remaining tile-edge boxes** (the `edges_removed` set) |
+| merging | `covis_fusion` with packaged defaults: class-agnostic intra- and cross-level fusion, whole-view geometry/class/score preference |
+| after merging | **remove finals still strictly cut by an interior tile border** (`cross_level.enable_unresolved_cut_removal: true`) |
 
 Config: `configs/experiment/v1/coco_2026_11_18/standard.yaml`. For a new
 dataset, copy it to `configs/experiment/v1/<dataset>/` and change `data.source`.
@@ -29,10 +29,14 @@ dataset, copy it to `configs/experiment/v1/<dataset>/` and change `data.source`.
   mAP50-95) and recovers some position-dependent misses, but each overlap
   misses objects the other finds; 10% was chosen as standard.
 - **Merging:** class-aware IoU 0.5 left one object with a box per class and
-  cut-off pieces beside whole boxes. `prefer_whole_boxes` lets a box seen whole
-  by one tile win over a higher-scoring box cut by another tile's border.
+  cut-off pieces beside whole boxes. On 2026-11-19 the legacy suppressor with
+  whole-box preference and edge removal scored best; `covis_fusion` (2026-12)
+  replaces it, keeping the same intent: a view seen whole decides geometry, class
+  and score over a higher-scoring view cut by another tile's border, and
+  fragments are stitched across tile seams rather than suppressed. Its defaults
+  come from synthetic experiments and still need detector-output evaluation.
 - **Edge removal:** removing boxes still on an interior tile edge after merging
-  clears nearly all remaining duplicates at no mAP cost.
+  cleared nearly all remaining duplicates at no mAP cost (legacy suppressor).
 
 ## Running inference
 
@@ -59,12 +63,13 @@ Long runs: launch detached (`setsid nohup ...`) so they survive session ends.
 
 ## Open items
 
-- Class-agnostic intersection-over-smaller merging can absorb a small object
-  lying inside the bounding box of a long diagonal one (seen in U1553 95
-  N1of1): one of the two loses its box.
+- Re-evaluate the standard on detector outputs with `covis_fusion` (the legacy
+  intersection-over-smaller absorption of a small object inside a long diagonal
+  box, seen in U1553 95 N1of1, is what its whole-box IoU matching and guarded
+  diagonal absorption address).
 - `sati eval` of an existing checkpoint under a different dataset or slicing
   config needs `data.prepared.uri=<existing prepared dir>`; `prepared_dataset_id`
   follows the dataset and slicing config (not `experiment.name`).
 - Current reference model: `SCRATCH/yolo-2026-11-18/2026-11-18_ff-223_sati-s_1-3/
-  checkpoints/best.a5b2fe.pt` (trained before these merge settings; merging
-  happens at inference, so it is unaffected).
+  checkpoints/best.a5b2fe.pt` (merging happens at inference, so the checkpoint is
+  unaffected by recombination changes).

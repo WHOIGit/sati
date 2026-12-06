@@ -33,6 +33,13 @@ from honbu import (
 )
 from pydantic import Field, model_validator
 
+from sati.config_schemas.recombination import (
+    CrossLevelConfig,
+    IntraLevelConfig,
+    RecombinationConfig,
+    SeamToleranceConfig,
+)
+
 
 class ExperimentConfig(HonbuExperimentConfig):
     """Names the family of runs a configuration belongs to.
@@ -228,49 +235,21 @@ class TrainingConfig(StrictModel):
     yolo_augment: YoloAugmentConfig = Field(default_factory=YoloAugmentConfig)
 
 
-class RecombinationConfig(StrictModel):
-    """Two-stage recombination: how boxes match, and what a match produces.
-
-    ``method`` defaults to ``nms`` because merging has no measured advantage yet
-    (design D16); ``greedy_nmm`` is selectable. ``max_merge_growth`` is inert
-    under ``nms``. Thresholds are metric-neutral names on purpose — ``0.8`` is
-    tuned for ``intersection_over_smaller``; an IoU config should set ``0.5``.
-    Both ``prefer_whole_boxes`` and ``drop_tile_edge_boxes`` are hashed
-    unconditionally.
-    """
-
-    method: Literal["nms", "greedy_nmm"] = "nms"
-    match_metric: Literal[
-        "intersection_over_union", "intersection_over_smaller"
-    ] = "intersection_over_smaller"
-    within_level_threshold: float = Field(default=0.8, ge=0.0, le=1.0)
-    cross_level_threshold: float = Field(default=0.8, ge=0.0, le=1.0)
-    max_merge_growth: float = Field(default=8.0, ge=1.0)
-    confidence_threshold: float = Field(default=0.05, ge=0.0, le=1.0)
-    class_agnostic: bool = True
-    prefer_whole_boxes: bool = False
-    drop_tile_edge_boxes: bool = False
-
-    @model_validator(mode="after")
-    def _drop_needs_prefer(self) -> "RecombinationConfig":
-        if self.drop_tile_edge_boxes and not self.prefer_whole_boxes:
-            raise ValueError(
-                "recombination.drop_tile_edge_boxes requires recombination.prefer_whole_boxes"
-            )
-        return self
-
-
 class PredictionConfig(StrictModel):
-    """Per-slice NMS, applied by the backend before SATI sees any box.
+    """Per-slice detector policy, applied by the backend before recombination.
 
-    Deliberately **not hashed** (marked ``DIRECTIVE`` on :class:`RootConfig` and
-    absent from every ``ACTIVE_BLOCKS`` entry): two runs differing only here
-    carry equal identities and different detections. Guarded by a test; values
-    remain recorded per run in ``config/resolved.yaml``.
+    ``iou`` and ``agnostic_nms`` are the backend's own per-slice NMS: marked
+    ``DIRECTIVE``, so they are recorded in ``config/resolved.yaml`` and excluded
+    from every behavioral and compatibility hash (guarded by test).
+    ``confidence_threshold`` is the inclusive input cutoff: passed to the backend,
+    applied to raw predictions before either fusion stage and to raw overlays,
+    and hashed into infer/eval ``config_hash`` and both ``recombination_hash``
+    scopes. Backend training/validation never read this block.
     """
 
-    iou: float = Field(default=0.7, ge=0.0, le=1.0)
-    agnostic_nms: bool = False
+    confidence_threshold: float = Field(default=0.05, ge=0.0, le=1.0)
+    iou: Annotated[float, DIRECTIVE] = Field(default=0.7, ge=0.0, le=1.0)
+    agnostic_nms: Annotated[bool, DIRECTIVE] = False
 
 
 class EvaluationConfig(StrictModel):
@@ -368,7 +347,7 @@ class RootConfig(StrictModel):
     model: ModelConfig
     training: TrainingConfig
     recombination: RecombinationConfig
-    prediction: Annotated[PredictionConfig, DIRECTIVE] = Field(default_factory=PredictionConfig)
+    prediction: PredictionConfig = Field(default_factory=PredictionConfig)
     evaluation: EvaluationConfig = Field(default_factory=EvaluationConfig)
     results: ResultsConfig = Field(default_factory=ResultsConfig)
     rendering: Annotated[RenderingConfig, DIRECTIVE] = Field(default_factory=RenderingConfig)
@@ -409,12 +388,14 @@ __all__ = [
     "TEMPLATED",
     "AutoLevelPolicyConfig",
     "CommandName",
+    "CrossLevelConfig",
     "DataConfig",
     "EvalOutputsConfig",
     "EvaluationConfig",
     "ExperimentConfig",
     "ExportOutputsConfig",
     "InferOutputsConfig",
+    "IntraLevelConfig",
     "LevelPolicyConfig",
     "ModelArchitectureConfig",
     "ModelConfig",
@@ -432,6 +413,7 @@ __all__ = [
     "ResolvedPath",
     "ResolvedString",
     "ResultsConfig",
+    "SeamToleranceConfig",
     "RootConfig",
     "RuntimeConfig",
     "SatiRuntimeConfig",

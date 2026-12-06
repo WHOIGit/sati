@@ -315,3 +315,31 @@ def test_execute_eval_renders_overlays_only_when_artifacts_enabled(tmp_path, mon
     final_entry = next(entry for entry in written if entry[0] == "final")
     assert final_entry[2] == ("ring", "spiral")
     assert (artifacts_dir / "2" / render_mod.FULLFRAME_SUBDIR / "final.jpg").is_file()
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        ["recombination.cross_level.enable_merge=false"],
+        ["recombination.intra_level.enable_merge=false", "recombination.cross_level.enable_merge=false"],
+    ],
+    ids=["cross-bypass", "both-bypassed"],
+)
+def test_execute_eval_with_bypassed_fusion_stages(tmp_path, overrides):
+    from sati.hashing import recombination_hash
+    from sati.manifests import VALIDATION_RESULTS_SCHEMA, read_manifest
+
+    cfg = _cfg(tmp_path, overrides)
+    _prepare_tiny_dataset(tmp_path, cfg)
+    backend = OracleBackend()
+    backend.prime((260, 180), [(0, (50.0, 40.0, 120.0, 90.0))], cfg)
+    checkpoint = tmp_path / "fake.pt"
+    checkpoint.write_bytes(b"checkpoint")
+    results, metrics = execute_eval(cfg, checkpoint=checkpoint, backend=backend)
+    rows = read_manifest(results, VALIDATION_RESULTS_SCHEMA).to_pylist()
+    levels = [r for r in rows if r["record_type"] == "level_merge"]
+    finals = [r for r in rows if r["record_type"] == "final_merge"]
+    assert len(finals) == len(levels)  # cross-level bypass lifts each level detection
+    assert {r["merge_strategy_name"] for r in levels + finals} == {"covis_fusion"}
+    assert {r["recombination_hash"] for r in finals} == {recombination_hash(cfg, "final_merge")}
+    assert metrics["mAP50"] > 0.0

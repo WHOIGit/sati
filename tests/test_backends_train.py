@@ -598,3 +598,36 @@ def test_staged_training_children_replay_selected_products_after_move(tmp_path, 
     data_yamls = {call[1] for call in fake.calls}
     assert len(data_yamls) == 2
     assert all(path.is_relative_to(tmp_path / "cache") for path in data_yamls)
+
+
+def test_training_kwargs_ignore_prediction_and_fusion_settings(tmp_path, monkeypatch):
+    captured = []
+
+    class FakeYolo:
+        def __init__(self, ref):
+            pass
+
+        def train(self, **kwargs):
+            captured.append(kwargs)
+            weights = Path(kwargs["project"]) / "ultralytics" / "weights"
+            weights.mkdir(parents=True, exist_ok=True)
+            (weights / "best.pt").write_bytes(b"best")
+            (weights / "last.pt").write_bytes(b"last")
+
+    monkeypatch.setattr(UltralyticsBackend, "_yolo", staticmethod(FakeYolo))
+    base = _cfg(tmp_path / "a")
+    changed = _cfg(
+        tmp_path / "b",
+        [
+            "prediction.confidence_threshold=0.4",
+            "prediction.iou=0.3",
+            "prediction.agnostic_nms=true",
+            "recombination.intra_level.enable_merge=false",
+            "recombination.cross_level.enable_cut_bridging=false",
+        ],
+    )
+    for cfg in (base, changed):
+        UltralyticsBackend().train(tmp_path / "data.yaml", cfg)
+    first, second = ({k: v for k, v in kw.items() if k != "project"} for kw in captured)
+    assert first == second
+    assert not {"conf", "iou", "agnostic_nms"} & set(first)

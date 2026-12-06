@@ -188,7 +188,7 @@ def test_config_compare_nway_levels_and_hash_attribution(tmp_path, monkeypatch):
             "config-compare",
             "@packaged",
             "@packaged",
-            "recombination.cross_level_threshold=0.7",
+            "recombination.cross_level.iou_threshold=0.4",
             "@packaged",
             "slicing.overlap_ratio=0.4",
             "--level",

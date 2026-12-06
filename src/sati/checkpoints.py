@@ -84,12 +84,10 @@ def build_inference_contract(
             "model_config_source": model_config_hash_full_source(cfg.model),
             "preprocessing_source": preprocessing_hash_full_source(cfg.slicing),
             "level_merge_recombination_source": recombination_hash_full_source(
-                cfg.recombination,
-                "level_merge",
+                cfg, "level_merge"
             ),
             "final_merge_recombination_source": recombination_hash_full_source(
-                cfg.recombination,
-                "final_merge",
+                cfg, "final_merge"
             ),
         },
     )

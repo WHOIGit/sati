@@ -37,6 +37,7 @@ class EchoBackend:
         self.loaded = None
         self.batches = []
         self.nms_kwargs = []  # what SATI passed for per-slice NMS, per batch
+        self.conf = []
 
     def train(self, data_yaml, cfg, *, resume_from=None):
         raise NotImplementedError
@@ -47,6 +48,7 @@ class EchoBackend:
     def predict(self, slices, *, imgsz, confidence_threshold, iou, agnostic_nms):
         self.batches.append(len(slices))
         self.nms_kwargs.append({"iou": iou, "agnostic_nms": agnostic_nms})
+        self.conf.append(confidence_threshold)
         return [[self.det] for _ in slices]
 
 
@@ -87,13 +89,12 @@ def test_rows_for_frame_record_types_and_provenance(tmp_path):
     (meta,) = by_type["frame_metadata"]
     assert meta["fullres_wh"] == [300, 200]
     for row in by_type["level_merge"]:
-        assert row["recombination_hash"] == recombination_hash(cfg.recombination, "level_merge")
-        # resolved from config now, not a module constant: `nms` happens to be the
-        # default, so assert it tracks the config rather than passing by accident
-        assert row["merge_strategy_name"] == cfg.recombination.method == "nms"
+        assert row["recombination_hash"] == recombination_hash(cfg, "level_merge")
+        assert row["merge_strategy_name"] == "covis_fusion"
         assert row["merged_class_ids"] and row["merged_class_ids"][0] == row["class_id"]
     for row in by_type["final_merge"]:
-        assert row["recombination_hash"] == recombination_hash(cfg.recombination, "final_merge")
+        assert row["recombination_hash"] == recombination_hash(cfg, "final_merge")
+        assert row["merge_strategy_name"] == "covis_fusion"
         assert row["source_levels"]
         assert row["merged_class_ids"] and row["merged_class_ids"][0] == row["class_id"]
     # merge rows always carry the absorbed-class list; a frame_metadata row omits
@@ -236,3 +237,66 @@ def test_prediction_defaults_mirror_the_library(tmp_path):
     result = infer_frame("f1", np.zeros((200, 300, 3), np.uint8), cfg, backend)
     assert all(k == {"iou": 0.7, "agnostic_nms": False} for k in backend.nms_kwargs)
     assert result.final_detections  # pipeline still produces output unchanged
+
+
+BYPASS = ["recombination.intra_level.enable_merge=false", "recombination.cross_level.enable_merge=false"]
+
+
+def test_backend_receives_the_prediction_policy_whatever_fusion_does(tmp_path):
+    pixels = np.zeros((200, 300, 3), np.uint8)
+    policy = ["prediction.confidence_threshold=0.3", "prediction.iou=0.4", "prediction.agnostic_nms=true"]
+    fused, bypassed = EchoBackend(), EchoBackend()
+    infer_frame("f1", pixels, _cfg(tmp_path, policy), fused)
+    infer_frame("f1", pixels, _cfg(tmp_path, [*policy, *BYPASS]), bypassed)
+    assert fused.conf == bypassed.conf and set(fused.conf) == {0.3}
+    assert fused.nms_kwargs == bypassed.nms_kwargs
+    assert fused.nms_kwargs[0] == {"iou": 0.4, "agnostic_nms": True}
+
+
+def test_bypassed_stages_emit_lifted_rows_with_provenance(tmp_path):
+    cfg = _cfg(tmp_path, BYPASS)
+    inference = infer_frame("f1", np.zeros((200, 300, 3), np.uint8), cfg, EchoBackend())
+    rows = rows_for_frame(
+        inference, cfg=cfg, hashes=run_hashes_for(cfg), dataset_split="holdout", source_uri="x"
+    )
+    levels = [r for r in rows if r["record_type"] == "level_merge"]
+    finals = [r for r in rows if r["record_type"] == "final_merge"]
+    assert len(levels) == len(inference.slice_predictions) == len(finals)
+    plan = inference.plan
+    for pred, level_row, final_row in zip(inference.slice_predictions, levels, finals):
+        spec = next(s for s in plan.slices if s.slice_id == pred.slice_id)
+        lvl_box = spec.affine_slice_to_level.apply_box(pred.bbox_slice_xyxy)
+        full_box = spec.affine_slice_to_fullres.apply_box(pred.bbox_slice_xyxy)
+        assert level_row["source_slice_ids"] == [pred.slice_id]
+        assert level_row["bbox_level_xyxy"] == pytest.approx(list(lvl_box))
+        assert final_row["source_levels"] == [pred.level]
+        assert final_row["bbox_fullres_xyxy"] == pytest.approx(list(full_box))
+        assert final_row["merged_class_ids"] == [pred.class_id]
+
+
+def test_results_parquet_column_layout_is_unchanged():
+    assert VALIDATION_RESULTS_SCHEMA.names == [
+        "record_type", "fullframe_id", "dataset_split", "run_id", "schema_version",
+        "level", "slice_id", "bbox_slice_xyxy", "bbox_level_xyxy", "bbox_fullres_xyxy",
+        "score", "class_id", "source_slice_ids", "source_levels", "merged_class_ids",
+        "merge_strategy_name", "recombination_hash", "source_uri", "fullres_wh",
+        "config_hash", "model_config_hash", "checkpoint_hash", "dataset_hash",
+        "prepared_dataset_hash", "target_schema_hash", "class_mapping_hash",
+        "preprocessing_hash", "effective_preprocessing_hash",
+    ]
+
+
+def test_execute_infer_bypass_is_inspectable(tmp_path):
+    from sati.inspect import summarize_results
+
+    imgs = tmp_path / "imgs"
+    imgs.mkdir()
+    cv2.imwrite(str(imgs / "a.png"), np.zeros((150, 250, 3), np.uint8))
+    cfg = _cfg(tmp_path, ["rendering.enabled=false", *BYPASS])
+    checkpoint = tmp_path / "fake.pt"
+    checkpoint.write_bytes(b"checkpoint")
+    out = execute_infer(cfg, checkpoint=checkpoint, input_path=imgs, backend=EchoBackend())
+    summary = summarize_results(out.parent)
+    assert summary["merge_strategies"] == ["covis_fusion"]
+    assert summary["record_types"]["level_merge"] == summary["record_types"]["final_merge"]
+    assert all(summary["hash_verification"].values())

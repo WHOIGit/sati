@@ -383,7 +383,7 @@ def test_option_a_dual_mode_eval_infer_export_and_guardrails(tmp_path, monkeypat
             "iou50",
             "--checkpoint",
             str(last_ckpt),
-            "recombination.cross_level_threshold=0.5",
+            "recombination.cross_level.iou_threshold=0.5",
         ],
     )
     assert r_named.exit_code == 0, r_named.output
@@ -974,9 +974,20 @@ def test_cli_schema_validation_errors_exit_cleanly_with_code_1(tmp_path):
                 str(dummy_ckpt),
                 "--input",
                 str(dummy_img),
-                "recombination.drop_tile_edge_boxes=true",
+                "recombination.cross_level.verify_covis_iou=0.9",
             ],
-            "prefer_whole_boxes",
+            "verify_covis_iou",
+        ),
+        (
+            [
+                "infer",
+                "--checkpoint",
+                str(dummy_ckpt),
+                "--input",
+                str(dummy_img),
+                "recombination.method=nms",
+            ],
+            "recombination.method",
         ),
     ]
     for argv, expected_snippet in cases:

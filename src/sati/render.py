@@ -42,7 +42,8 @@ import numpy as np
 from sati.config_schemas import RootConfig
 from sati.errors import SatiError
 from sati.materialize import LevelPyramid, build_level_pyramid
-from sati.tiling import Affine, Box, FramePlan, LevelDetection, SlicePrediction
+from sati.recombination import LevelDetection, SlicePrediction, level_to_fullres_scale
+from sati.tiling import Affine, Box, FramePlan
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from sati.infer import FrameInference
@@ -92,14 +93,11 @@ class Artifact:
 def _level_lift(plan: FramePlan, level_index: int) -> Affine:
     """Level coords → full-res, by realized scale.
 
-    Identical to the lift ``tiling.merge_cross_level_counted`` applies, so a
+    Identical to the lift ``recombination.merge_cross_level`` applies, so a
     stacked artifact draws a box exactly where Stage 2 matched it.
     """
-    fullres_w, fullres_h = plan.fullres_wh
-    level = plan.level(level_index)
-    return Affine(
-        sx=fullres_w / level.width, sy=fullres_h / level.height, tx=0.0, ty=0.0
-    )
+    sx, sy = level_to_fullres_scale(plan, level_index)
+    return Affine(sx=sx, sy=sy, tx=0.0, ty=0.0)
 
 
 def filtered_predictions(
@@ -151,7 +149,7 @@ def plan_artifacts(
     """
     plan = inference.plan
     kinds = cfg.rendering.kinds
-    threshold = cfg.recombination.confidence_threshold
+    threshold = cfg.prediction.confidence_threshold
     class_categories = tuple(
         class_name(class_id, class_names)
         for class_id in sorted({*class_names, *_observed_class_ids(inference)})

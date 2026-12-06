@@ -38,6 +38,28 @@ full timestamps (`YYYY-MM-DD HH:MM TZ`); earlier headings are date-only.
 
 ## 2026-07-02 — sati.tiling
 
+## 2026-12-05 20:45 EST — covisibility-fusion implementation choices
+
+28. **`intra_level` has no `cut_tolerance_px`.** Strict cuts are consumed only by
+    cross-level reporting/removal, and Stage 2 recomputes flags with its own tolerances,
+    so an intra strict tolerance would be authored but never active. Add it if you want
+    level detections to carry a strict-cut diagnostic.
+29. **`config_hash` is now a versionless Honbu `SourceHash`, not a `FieldHash`.** A
+    `FieldHash` cannot substitute the effective fusion projection. Effect in Honbu: by-hash
+    config-compare attributes `config_hash` moves through source-path diffs (works, tested)
+    instead of `FieldHash` include sets, and the run-compare "recipe version differs →
+    diff resolved.yaml" branch no longer applies to it (`config_hash` carries no version).
+    A Honbu-level "projected FieldHash" hook would restore the declarative form.
+30. **Legacy class-aware experiments** (`combo1`, `manual/baseline`, `keila_2026_10_22`,
+    `sam2dirty/start_zoom`, `coco_2026_11_18/sati`) now set `class_agnostic: false` in both
+    stages and otherwise use packaged `covis_fusion` defaults. `combo1b/greedy_nmm` was
+    retired. Say if any arm should pin different fusion settings.
+31. **Smaller readings of the spec:** cross-level exclusivity rejects *any* two seam-whole
+    detections from one level (the D016A prototype also required IoU below threshold);
+    diagonal absorption does not apply `min_covis_dim_px` (it has its own IoS/axis gates);
+    sliver rescue during verification tests the member against the proposed box using the
+    member's own seam tolerance.
+
 ## 2026-11-18 17:20 EST — sati eval caps detections at 100 per frame
 
 27. ~~`sati.evaluation.coco_map_scores` uses pycocotools' default `maxDets=[1,10,100]`~~ —

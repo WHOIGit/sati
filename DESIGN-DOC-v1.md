@@ -21,7 +21,7 @@ expensive to retrofit:
 |---|---|
 | Pydantic schemas + Hydra Compose + Typer CLI | one resolution-stack mode (automatic factor) |
 | Parquet manifests, full backtraceability | no zarr — levels built in memory, slices **materialized to disk** |
-| Tall `validation_results.parquet` + `record_type` | recombination is NMS-only at both stages |
+| Tall `validation_results.parquet` + `record_type` | one recombination algorithm (`covis_fusion`), no sweeps |
 | Compatibility-hash family | every slice is exactly nominal×nominal via **stretch**, never rectangular |
 | Two-stage recombination with provenance | stock ultralytics — zero custom datasets/trainers/losses |
 | Invertible per-axis affine per slice | no sampling knobs (all slices used once; all negatives kept) |
@@ -34,7 +34,7 @@ recombination, and results schemas survive the upgrade unchanged.
 ### Non-goals for v1
 - Zarr / on-the-fly slicing, custom dataloaders or trainers, custom loss.
 - Explicit scale lists, short-side floors, sampling weights, `negative_sample_ratio`.
-- Non-greedy NMM / LSNMS / favorability scoring / edge penalties in recombination.
+- LSNMS / favorability scoring / edge penalties in recombination; mask/OBB fusion.
 - Parameter sweeps. Segmentation/keypoints. mmdetection.
 
 ---
@@ -149,13 +149,9 @@ The entire v1 option set — anything not listed has no schema field:
 | `model.imgsz` | int, optional (defaults to `slicing.nominal_slice_size`) | model input size |
 | `training.*` | epochs, batch, lr, device | passed through to backend |
 | `training.yolo_augment.*` | YOLO train augment kwargs, **off by default** | schema defaults deactivate every knob; compose `augmentation/ultralytics` for stock behavior; per-knob `null` defers that one knob to Ultralytics |
-| `recombination.method` | `nms` \| `greedy_nmm`, `nms` | suppress, or union the cluster envelope |
-| `recombination.match_metric` | `intersection_over_union` \| `intersection_over_smaller`, IoS | IoU cannot match a clipped fragment (§6.2) |
-| `recombination.within_level_threshold` | float, `0.8` | Stage-1 match threshold (metric-neutral name) |
-| `recombination.cross_level_threshold` | float, `0.8` | Stage-2 match threshold |
-| `recombination.max_merge_growth` | float ≥ 1, `8.0` | envelope area cap, ×winner; inert under `nms` |
-| `recombination.confidence_threshold` | float, `0.05` | applied before Stage 1 |
-| `recombination.class_agnostic` | bool, `true` | matching mode for both stages |
+| `recombination.intra_level.*` | strict stage block, all `enable_*` `true` | Stage 1 `covis_fusion` (§6.2): 12 switches, thresholds, seam tolerance, resolution modes |
+| `recombination.cross_level.*` | strict stage block, all `enable_*` `true` | Stage 2 `covis_fusion` (§6.2): 15 switches, thresholds, tolerances, weighting, modes |
+| `prediction.confidence_threshold` | float, `0.05` | inclusive input cutoff: backend `conf`, raw inputs to Stage 1, raw overlays; **hashed** for infer/eval and both merge scopes |
 | `prediction.iou` | float, `0.7` | per-slice NMS IoU inside the backend; **unhashed** (§4.7) |
 | `prediction.agnostic_nms` | bool, `false` | per-slice class-agnostic NMS; **unhashed** (§4.7) |
 | `results.cache_slice_predictions` | bool, `false` | persist `slice_prediction` rows (§4.5) |
@@ -321,7 +317,7 @@ includes.
 | `model_config_hash` | buildable architecture/input/output shape; no initialization weights |
 | `checkpoint_hash` | canonical `.pt` bytes after embedding the inference contract |
 | `model_hash` | versioned exported model content (file or directory tree) |
-| `recombination_hash` | strategy name + per-strategy version + match/merge params (metric, thresholds, `max_merge_growth`, `class_agnostic`, confidence), scoped per record_type: within-level config on `level_merge`; within-level **+** cross-level on `final_merge`. Both scopes' sources are stored in the `_metadata.json` sidecar so a row's value is independently verifiable. |
+| `recombination_hash` | source version `6`: algorithm `covis_fusion`, strategy version `1`, row scope, `prediction.confidence_threshold`, and the **effective** stage settings (§6.2): `intra_level` on `level_merge`; `intra_level` **+** `cross_level` on `final_merge`. Both scopes' sources are stored in the `_metadata.json` sidecar so a row's value is independently verifiable. |
 
 **`rendering` is also outside this family, for the opposite reason.** It contributes to no
 hash because it *cannot* change a detection, a metric, or a result row — rendering is
@@ -331,17 +327,24 @@ result. So unlike `prediction` below, this omission is not a deferred gap; it is
 guarantee. A guard test asserts it (`rendering` is marked `DIRECTIVE`), and `style_config`
 would additionally drop out as a `PortablePath` even if the block were listed.
 
-**One behavioral block is deliberately outside this family: `prediction`.** The per-slice
-NMS parameters (§7) contribute to no hash — `prediction` appears in no command's active-block
-projection. The consequence, stated plainly because the rest of this section implies the
+**Two behavioral fields are deliberately outside this family: backend NMS.**
+`prediction.iou` and `prediction.agnostic_nms` (§7) are marked `DIRECTIVE` and contribute to
+no hash. The consequence, stated plainly because the rest of this section implies the
 opposite: **equal identities do not guarantee equal detections.** Two runs differing only in
-`prediction.iou` or `prediction.agnostic_nms` carry identical `config_hash` values and
-produce different output, so any cross-run comparison must read `prediction` out of
-`config/resolved.yaml` rather than trusting digests alone. The values *are* recorded there
-every run, which is the difference between this and the un-instrumented state it replaced. A
-guard test asserts the omission so that hashing it later is a deliberate, version-bumped
-decision; the better eventual shape is a scope-aware `prediction_hash` stamped on
-`slice_prediction` rows, not folding it into command-scoped `config_hash`.
+those fields carry identical digests and produce different output, so any cross-run
+comparison must read them out of `config/resolved.yaml`, where they are recorded every run.
+A guard test asserts the omission. `prediction.confidence_threshold` is different: it is the
+inclusive input cutoff for both fusion stages, so infer/eval `config_hash` and both
+`recombination_hash` scopes include it — even when both stages are bypassed — while
+compatibility identities exclude it.
+
+**Effective settings, not authored settings.** `config_hash` for infer/eval replaces the
+verbatim `recombination` block with the same configuration-only projection that feeds
+`recombination_hash` and hash inspection: a bypassed stage is `{"enable_merge": false}`;
+reachable switches carry their state; settings with no enabled consumer are omitted. An
+inert descendant (say, a diagonal threshold under disabled cut bridging) therefore moves no
+digest, while `config/resolved.yaml` still records every authored value for replay and
+comparison. `config_hash` stays versionless and bare-namespaced.
 
 **Decided (2026-08-03, updated for Honbu):** field exclusion is type-driven, never a
 hand-maintained list. Every path-typed schema field uses Honbu's `PortablePath` (or
@@ -500,85 +503,121 @@ inverse), clip to the slice, then:
 
 Both exclusions are recorded per row in `slice_annotations.parquet` (§4.4), never silently.
 
-### 6.2 Recombination — two stages, configurable matching + optional merging
+### 6.2 Recombination — two-stage covisibility fusion (`covis_fusion` v1)
 
-Both stages are behind a `Strategy` interface (the cross-scale heuristic is the project's
-research axis). Each stage clusters greedily by score, ties broken by input index, under a
-configurable **match metric**, and then either discards the non-winning members
-(`method: nms`, the default) or replaces the winner's box with the cluster envelope
-(`method: greedy_nmm`). The winner's score and class are kept in both modes.
+`sati.recombination` implements one versioned algorithm. Its name is provenance
+(`merge_strategy_name`, `recombination_hash`), not a selector. Each stage reads only its own
+strict block (`recombination.intra_level`, `recombination.cross_level`) and its own inputs;
+numeric settings are authored per stage even where the field names match. The inclusive
+`prediction.confidence_threshold` cutoff applies before Stage 1.
 
-**Match metric.** `intersection_over_smaller` is the default, not IoU. A slice-clipped
-fragment is a *strict subset* of its whole detection, so their IoU degenerates to the area
-ratio and can never clear a usable threshold — a 24px clip of a 100px object scores IoU
-0.24. IoS scores it 1.0. This is why SAHI defaults to IoS and why SATI does. Thresholds are
-named `within_level_threshold` / `cross_level_threshold` rather than `*_iou` precisely
-because the metric is a choice; `0.8` is tuned for IoS, and an IoU config should set `0.5`.
+**Bypass.** `enable_merge: false` passes every accepted input through — transformed into the
+stage's output space, with its class, score, source slices/levels and viewport — and skips
+every child operation. Both bypasses compose: each accepted slice prediction then yields one
+level detection and one final detection.
 
-**Tile-cut boxes (opt-in, 2026-11-19).** Under `nms` a box cut by its slice's interior
-border can outscore the whole box of the same object from an overlapping slice and win,
-leaving a half box and a stray remainder. `recombination.prefer_whole_boxes` makes such a
-cluster take its best whole member's box (else the growth-bounded envelope of the cut
-pieces), keeping the winner's score and class. `recombination.drop_tile_edge_boxes`
-(requires it) then removes final boxes still cut by tiling: a single slice's box ending on
-its interior border, or a stitched envelope with a side no contributing slice saw past.
-Measured on the ichthyolith 2026-11-18 validation frames: mAP50-95 0.478 → 0.492 and
-overlapping pairs 36 → 3 (`REPORTS/DATASET_2026-11-18.md`). Both are off by default and
-hashed only when on.
+**Observations and cuts.** Stage 1 works in level pixels: each prediction carries its box,
+slice window, score and class. Order sides left, top, right, bottom; a window side on the
+frame border is never a cut. An interior side is **seam-cut** within
+`clamp(seam_tolerance.rel_box_fraction × box_dimension, min_px, max_px)` (perpendicular box
+dimension, native level px; defaults 0.15, 14, 32) and **strict-cut** within
+`cross_level.cut_tolerance_px` (2.5). Seam flags drive matching, exclusivity, per-side edge
+eligibility and every whole preference; strict flags drive only unresolved-cut reporting and
+final removal. A level detection carries its resolved box, one class, one score, all
+contributing classes, and the enclosing rectangle of its contributing windows — for an
+L-shaped tile group this includes the missing corner, the chosen approximation for
+cross-level clipping. Stage 2 lifts boxes and viewports by the realized per-axis scale and
+recomputes seam/strict flags with **its own** tolerances at each observation's native level.
+
+**Matching.** Every rule requires positive box intersection and uses inclusive thresholds;
+`class_agnostic: false` admits edges only between equal (resolved) classes.
+
+- Stage 1 same-slice pairs: plain IoU ≥ `same_slice_iou_threshold` (0.70).
+- Stage 1 different slices and Stage 2 pairs involving a seam-cut member (**cut bridging**):
+  clip both boxes to the shared viewport; both clipped widths and heights must reach
+  `min_covis_dim_px` (3; across levels the finer observation's converted minimum per axis);
+  clipped IoU ≥ `covis_iou_threshold` (0.50 intra, 0.45 cross).
+- Stage 2 whole pairs from different levels: full-res IoU ≥ `iou_threshold` (0.45). Pairs
+  within one level never match in Stage 2.
+- **Boundary extension.** When one box extends beyond the other's window side by more than
+  the larger of their adaptive tolerances, the local box must end within its own tolerance
+  of that border (verified extension). The optional veto rejects a pair missing that
+  endpoint, in either direction.
+- **Sliver rescue** needs verified extension on its seam even without the veto: clipped
+  IoS ≥ `sliver_ios_threshold` (0.80) and perpendicular 1D IoU ≥ `perp_axis_1d_iou` (0.60);
+  on a two-axis cut, min axis IoU ≥ `corner_min_1d_iou` (0.45).
+- **Diagonal absorption** (Stage 2 cut-bridge alternative): a coarser whole member with
+  verified extension beyond a finer cut member's border; compare the fine box with the
+  coarse box clipped to the fine viewport: IoS ≥ `diagonal_ios_threshold` (0.85), cut-axis
+  1D IoU ≥ `cut_axis_1d_iou` (0.70) and, with `require_outer_perp_edge`, one perpendicular
+  outer edge aligned within the fine member's seam tolerance.
+
+Edge score is the maximum over passing rules (plain/clipped IoU; sliver: mean of clipped
+IoU and tested axis IoU; diagonal: mean of IoS and cut-axis IoU). Stable member IDs are
+ranks of (level, slice, original prediction ordinal); a cluster's stable ID is its lowest
+member ID. Edges sort by descending score, descending member-score sum, then ascending
+member IDs; ties anywhere resolve by lowest ID. Candidates come from x-sweeps (same-slice
+pairs, overlapping slice windows prefiltered to the shared strip, full-res boxes across
+levels) — an exact optimization with an exhaustive test oracle; dense overlap can still be
+quadratic.
+
+**Constrained stitching.** Edges are accepted in order into clusters. Without
+`enable_transitive_stitching` only disjoint direct pairs merge. Exclusivity rejects a union
+holding two same-slice boxes below the same-slice threshold (Stage 1) or two whole
+detections from one level (Stage 2). Verification resolves the proposed geometry, clips it
+to each member's viewport and requires IoU ≥ `verify_covis_iou` (0.40 intra, 0.35 cross);
+an enabled rescue on its parent matching path may satisfy it with the same seam tests, the
+diagonal exception only with a qualifying coarser whole member in the candidate.
+
+**Resolution (per stage, independent).**
+
+- Geometry: with whole preference and any seam-whole member, only those members are
+  eligible (`finest_whole_level_only` further keeps the finest such level). Without edge
+  fusion copy the highest-scoring eligible box. With it, fuse each side from members uncut on
+  that side (outermost extent when none), by `edge_fusion_mode` (`weighted_mean`,
+  `weighted_median`, `best_single`); weight `max(0.0001, score)`, times
+  `realized_axis_scale ** resolution_weight_power` (default 2) across levels when resolution
+  weighting is on. Intra `cut_only_perp_mode: envelope` takes the outer extent on the axis
+  perpendicular to a cut shared by every member of a cut-only cluster. A degenerate fused
+  axis falls back to the envelope.
+- Class: `class_voting_mode` `whole_weighted` (whole members if any, else all),
+  `all_weighted`, or `max_score`; weighted modes sum one score per member by class (lowest
+  class ID on ties). Stage 2 counts each level detection once, weighted by its geometric-mean
+  realized scale `** class_resolution_power` (default 0). Disabled voting picks the
+  highest-score member's class.
+- Score: `max_whole_preferred` (default), `max`, or `consensus_boost`
+  `min(1, m + 0.02 × (n − 1) × (1 − m))`; disabled aggregation takes the maximum input score.
+- `merged_class_ids`: the resolved class first, then every other contributing slice class
+  ascending — for voting, fallback selection and bypasses alike.
+- Stage 2 recomputes unresolved sides against contributor viewports (a frame edge, or any
+  viewport extending past the side by more than that contributor's strict tolerance, clears
+  it) and, with `enable_unresolved_cut_removal`, drops strict-cut finals.
+
+**Switches.** Every stage exposes `enable_merge`, `enable_boundary_extension_check`,
+`enable_sliver_rescue`, `enable_transitive_stitching`, `enable_exclusivity_check`,
+`enable_cluster_verification`, `enable_edge_fusion`, `enable_whole_geometry_preference`,
+`enable_class_voting` and `enable_score_aggregation`; Stage 1 adds
+`enable_same_slice_matching` and `enable_overlap_matching`; Stage 2 adds
+`enable_whole_box_matching`, `enable_cut_bridging`, `enable_diagonal_cut_absorption`,
+`enable_resolution_weighting` and `enable_unresolved_cut_removal`. All default `true`. A
+disabled parent makes its descendants inert even when their authored switches stay `true`.
+
+**Validation.** Fractions and IoU/IoS thresholds lie in [0, 1]; pixel distances and powers
+are nonnegative; `min_covis_dim_px > 0`; `seam_tolerance.min_px ≤ max_px`. Cross-field
+relations apply only when their consumers are active (strict ≤ seam minimum, verification ≤
+its match thresholds, corner ≤ perpendicular threshold). Retired flat keys (`method`,
+`max_merge_growth`, …) are rejected by strict validation.
+
+**Effective settings.** `sati.config_schemas.recombination.effective_stage_settings` is the
+single configuration-only projection of what can influence a stage, shared by validation,
+both `recombination_hash` scopes, infer/eval `config_hash` and hash inspection (§4.7).
 
 **Class-agnostic by default — a deliberate mAP trade.** One object must not keep two
-detections that differ only in class. Because both stages are score-ordered greedy, the most
-confident class wins with no extra tie-break logic. `merged_class_ids` on each merge row
-records every absorbed class, winner's first — without it a collapse makes the losing class
-unrecoverable, and near-ties do occur.
-
-Measured cost: **-14.3% mAP50_95**, concentrated as ~-36% AP in the lowest-confidence
-classes, because the absorbed cross-class boxes are true positives extending the per-class
-recall tail rather than duplicates. This is accepted on purpose: the primary objective is
-clean output for a human reviewer, for whom a duplicate box with a disagreeing class is
-noise regardless of COCO AP. Consequently **mAP is not comparable across the
-`class_agnostic` setting** — under `true` it measures output policy as much as model quality.
-Set `class_agnostic: false` for an honest benchmark (`v1/combo1/default` is pinned there);
-the review-objective metric is the collapsed-duplicate count reported by
-`sati inspect results`.
-
-**Stage 1 — within-level.** Per `(fullframe_id, level)`: apply `confidence_threshold`; map
-raw boxes through `affine_slice_to_level` into shared level coordinates; cluster and combine
-at `within_level_threshold`. Winners become `level_merge` rows (`bbox_level_xyxy`) recording
-contributing `slice_id`s, `merged_class_ids`, `merge_strategy_name`, and a
-`recombination_hash` over within-level params only.
-
-**Stage 2 — cross-level.** Per `fullframe_id`: lift each `level_merge` box to full-res by
-the level's realized scale; cluster and combine at `cross_level_threshold`, **ranked by raw
-confidence** (no favorability weighting in v1). Winners become `final_merge` rows
-(`bbox_fullres_xyxy`) recording `source_levels`, `merged_class_ids`, and a
-`recombination_hash` over within-level + cross-level params.
-
-**Bounded envelopes — a deliberate departure from SAHI**, which unions unconditionally. A
-merge takes the envelope only when its area is at most `max_merge_growth` (default `8.0`)
-times the winner's own area; otherwise the winner keeps its box. Matched members are
-consumed either way, so a blocked merge degrades that one cluster to `nms` behavior and the
-detection count is never affected. The motivation is measured: a large false-positive blob
-nests around genuine small detections (IoS 1.000, IoU 0.002), and because a small box
-outscores the blob, an unbounded union replaced a 137×102 box with a 2658×1206 one — 248×
-inflation. Observed legitimate merges needed ≤3.2× and a slice-clipped fragment needs
-`1 / area_ratio` (4.17× for a 24px clip of a 100px object), so `8.0` sits mid-gap: it admits
-every observed legitimate merge and still blocks the blob by 31×. The bound's accepted cost
-is that a fragment smaller than `1 / max_merge_growth` — 12.5% at the default — is suppressed
-rather than restored. The bound is applied per merge, so end-to-end inflation across both
-stages is bounded by `max_merge_growth ** 2`. Cap activations are counted and reported so that is observable, not invisible.
-
-**Not idempotent.** Matching evaluates against the *original* winner box in a single pass
-(SAHI's behavior, and what keeps the stage deterministic), so feeding `final_merge` boxes
-back through a stage can merge further. Nothing in the pipeline does this; no test asserts
-round-trip stability.
-
-Superseded v1 note: the previous mitigation for edge fragments — configure
-`overlap_ratio ≥ largest_expected_object / nominal_slice_size` — was inadequate on its own,
-because overlap changes *whether* a whole detection exists, not whether the metric can match
-a fragment to it. Overlap is still required for a whole detection to exist anywhere; IoS is
-what then deduplicates against it. Stage-2 confidence ranking remains unweighted until v2's
-favorability/edge machinery.
+detections that differ only in class; `merged_class_ids` keeps the disagreement
+recoverable. Agnostic matching absorbs cross-class true positives that extend the per-class
+recall tail, so **mAP is not comparable across the `class_agnostic` setting**; set it to
+`false` in a stage for an honest benchmark (`v1/combo1/default` does so in both).
+Real-model evaluation and threshold tuning of the shipped defaults are separate work.
 
 ---
 
@@ -688,7 +727,7 @@ stack, under `artifacts/<image-stem>/fullframes/`:
 
 Reading down either column attributes a box's appearance or disappearance to a
 specific stage. `raw-level-N` shows slice predictions at or above
-`recombination.confidence_threshold` — the filter is the first thing Stage 1 does, so
+`prediction.confidence_threshold` — the filter is the first thing Stage 1 does, so
 an unfiltered image would blame merging for the filter's removals. Level-indexed
 images are drawn on that level's realized dimensions (the same
 `build_level_pyramid` pixels the slicer saw) and the stacked and final images on the
@@ -714,7 +753,7 @@ Two config systems meet here, and the split is deliberate:
 
 | you want to change | you edit | hashed? |
 | --- | --- | --- |
-| which images exist, layout, naming, canvas, the confidence filter | SATI config (`rendering.*`, `recombination.confidence_threshold`) | only `confidence_threshold` |
+| which images exist, layout, naming, canvas, the confidence filter | SATI config (`rendering.*`, `prediction.confidence_threshold`) | only `confidence_threshold` |
 | colors, `line_weight`, `text_size`, `text_align`, `opacity`, the label template, encoding | the coconut-crab TOML at `rendering.style_config` | no |
 
 SATI does not re-validate the TOML — coconut-crab's `ConfigError` is the authority,
@@ -787,7 +826,8 @@ track one-to-one. That is intrinsic to SATI, not a bug.
 | `sati.hashing` | Honbu `HashSpec` declarations + canonical hash family (§4.7) |
 | `sati.dataset_identity` | logical/prepared dataset projections |
 | `sati.checkpoints` | embedded contracts and checkpoint finalization |
-| `sati.tiling` | level stack, per-axis tiling + stretch, affines, annotation projection, recombination |
+| `sati.tiling` | level stack, per-axis tiling + stretch, affines, annotation projection |
+| `sati.recombination` | two-stage `covis_fusion` (§6.2) |
 | `sati.materialize` | slice/label emission to disk + `data.yaml` generation |
 | `sati.backends` | `Backend` protocol + stock-ultralytics impl |
 | `sati.train` / `sati.infer` / `sati.evaluation` / `sati.export` | orchestration per command |
@@ -823,7 +863,7 @@ Honbu's `split_dash_rule`, exiting with code `1` on refusal).
 
 Zarr pyramid store · on-the-fly slicing datasets · custom ultralytics dataset/trainer ·
 native rectangular & whole-frame slices (stretch removed) + backend preprocessing capture ·
-explicit scale lists + short-side floor · non-greedy NMM/LSNMS, favorability scoring, edge
+explicit scale lists + short-side floor · LSNMS, favorability scoring, edge
 proximity/penalty · post-hoc recombination sweeps · per-level sampling weights ·
 `negative_sample_ratio` · parameter-sweep config generation · per-scale mAP semantics ·
 resolution-aware loss and beyond (v2 §11).
@@ -836,18 +876,13 @@ resolution-aware loss and beyond (v2 §11).
 - **Storage blow-up.** Materializing every slice of every level roughly doubles-plus the
   dataset on disk (overlap × levels). Accepted for v1 simplicity; PNG default keeps it
   lossless. v2's zarr + on-the-fly removes it.
-- **Confidence-only cross-level ranking.** Edge fragments can still outrank whole coarse
-  detections. Since `recombination-match-and-merge` this costs the *box* rather than the
-  detection: IoS matching deduplicates the pair, and `greedy_nmm` restores the whole extent
-  when the fragment wins — up to `max_merge_growth`. Unweighted ranking itself waits for v2
-  favorability.
-- **Un-hashed per-slice NMS (partly resolved).** `config.prediction` now pins `iou` and
-  `agnostic_nms` (§7) instead of leaving them to library defaults, so they are recorded per
-  run and frozen against ultralytics drift. What remains open is that they are **not
-  hashed** (§4.7): equal identities still do not guarantee equal detections for these two
-  fields. Also still true: the class-aware per-slice pass is what *emits* the cross-class
-  duplicates §6.2 then collapses, so `prediction.agnostic_nms` and
-  `recombination.class_agnostic` are two levers on one phenomenon.
+- **Un-hashed per-slice NMS.** `prediction.iou` and `prediction.agnostic_nms` are pinned
+  (§7) and recorded per run but **not hashed** (§4.7): equal identities do not guarantee
+  equal detections for these two fields. The class-aware per-slice pass is what *emits* the
+  cross-class duplicates §6.2 then collapses, so `prediction.agnostic_nms` and the stages'
+  `class_agnostic` are two levers on one phenomenon.
+- **Untuned fusion defaults.** `covis_fusion` thresholds come from synthetic D016A
+  experiments; detector-output evaluation is deferred.
 - **Scale starvation.** Few coarse slices per frame; no sampling knobs yet — monitor §11
   diagnostics.
 - **Stale YOLO tree.** The materialized tree is derived from manifests; re-running `prepare`

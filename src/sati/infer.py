@@ -53,15 +53,14 @@ from sati.manifests import (
 )
 from sati.materialize import LevelPyramid, build_level_pyramid, emit_slice
 from sati.render import artifacts_enabled, render_frame
-from sati.tiling import (
+from sati.recombination import (
+    ALGORITHM_NAME,
     FinalDetection,
-    FramePlan,
     LevelDetection,
     SlicePrediction,
-    merge_strategy,
-    plan_frame,
     recombine,
 )
+from sati.tiling import FramePlan, plan_frame
 
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
 
@@ -214,7 +213,7 @@ def infer_frame(
         per_slice = backend.predict(
             emitted,
             imgsz=cfg.model.imgsz,
-            confidence_threshold=cfg.recombination.confidence_threshold,
+            confidence_threshold=cfg.prediction.confidence_threshold,
             iou=cfg.prediction.iou,
             agnostic_nms=cfg.prediction.agnostic_nms,
         )
@@ -230,7 +229,12 @@ def infer_frame(
                 for det in detections
             )
 
-    level_detections, final_detections = recombine(predictions, plan, cfg.recombination)
+    level_detections, final_detections = recombine(
+        predictions,
+        plan,
+        cfg.recombination,
+        confidence_threshold=cfg.prediction.confidence_threshold,
+    )
     return FrameInference(
         fullframe_id=fullframe_id,
         fullres_wh=fullres_wh,
@@ -266,11 +270,10 @@ def rows_for_frame(
         "preprocessing_hash": hashes.preprocessing_hash,
         "effective_preprocessing_hash": hashes.effective_preprocessing_hash,
     }
-    level_hash = recombination_hash(cfg.recombination, "level_merge")
-    final_hash = recombination_hash(cfg.recombination, "final_merge")
-    # resolved from config, not a module constant: `nms` stays version 1 forever
-    # rather than appearing to change when a sibling strategy is added
-    strategy_name, _ = merge_strategy(cfg.recombination)
+    level_hash = recombination_hash(cfg, "level_merge")
+    final_hash = recombination_hash(cfg, "final_merge")
+    # the version lives in the scoped hash source, alongside the row scope
+    strategy_name = ALGORITHM_NAME
 
     rows: list[dict] = [
         {
@@ -487,8 +490,8 @@ def write_results_sidecar(
                 # family. Without them the row value cannot be recomputed.
                 **{
                     f"recombination_hash_{scope}": HashWithSource(
-                        value=recombination_hash(cfg.recombination, scope),
-                        source=recombination_hash_full_source(cfg.recombination, scope),
+                        value=recombination_hash(cfg, scope),
+                        source=recombination_hash_full_source(cfg, scope),
                     )
                     for scope in ("level_merge", "final_merge")
                 },

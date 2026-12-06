@@ -49,13 +49,12 @@ training:
   device: null
 
 recombination:
-  # Pinned to pre-change v1 behavior (recombination-match-and-merge D5): the
-  # packaged defaults moved to intersection-over-smaller / class-agnostic at 0.8.
-  # This experiment keeps class-aware IoU 0.5 so it remains the ablation reference.
-  method: nms
-  match_metric: intersection_over_union
-  within_level_threshold: 0.5
-  cross_level_threshold: 0.5
-  max_merge_growth: 8.0
+  # covis_fusion: keeps this experiment's class-aware matching in both stages;
+  # every other fusion setting is the packaged default.
+  intra_level:
+    class_agnostic: false
+  cross_level:
+    class_agnostic: false
+
+prediction:
   confidence_threshold: 0.05
-  class_agnostic: false

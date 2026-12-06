@@ -88,7 +88,8 @@ def test_generated_identities_and_directives_are_honbu_marked():
         "experiment.name",
         "training.device",
         "rendering",
-        "prediction",
+        "prediction.iou",
+        "prediction.agnostic_nms",
         "prepare_outputs.dir_template",
         "training_outputs.dir_template",
         "eval_outputs.dir_template",
@@ -131,7 +132,7 @@ def test_config_hash_is_portable_command_aware_and_output_independent(tmp_path):
     assert "run_id" not in source["runtime"]
     assert "infer_outputs" not in source
     assert "prepared_cache_root" not in prepare_source
-    changed = _cfg(tmp_path, ["recombination.cross_level_threshold=0.7"])
+    changed = _cfg(tmp_path, ["recombination.cross_level.iou_threshold=0.4"])
     assert config_hash(a, "infer") != config_hash(changed, "infer")
     assert config_hash(a, "prepare") == config_hash(changed, "prepare")
 
@@ -214,14 +215,8 @@ def test_identity_sources_match_golden_fixture(tmp_path):
         "class_mapping": class_mapping_hash_full_source(classes),
         "model": model_config_hash_full_source(cfg.model),
         "preprocessing": preprocessing_hash_full_source(cfg.slicing),
-        "level_recombination": recombination_hash_full_source(
-            cfg.recombination,
-            "level_merge",
-        ),
-        "final_recombination": recombination_hash_full_source(
-            cfg.recombination,
-            "final_merge",
-        ),
+        "level_recombination": recombination_hash_full_source(cfg, "level_merge"),
+        "final_recombination": recombination_hash_full_source(cfg, "final_merge"),
     }
     fixture = json.loads((Path(__file__).parent / "fixtures" / "hash_sources.json").read_text())
     assert sources == fixture["sources"]
@@ -236,8 +231,8 @@ def test_identity_sources_match_golden_fixture(tmp_path):
         "class_mapping": class_mapping_hash(classes),
         "model": model_config_hash(cfg.model),
         "preprocessing": preprocessing_hash(cfg.slicing),
-        "level_recombination": recombination_hash(cfg.recombination, "level_merge"),
-        "final_recombination": recombination_hash(cfg.recombination, "final_merge"),
+        "level_recombination": recombination_hash(cfg, "level_merge"),
+        "final_recombination": recombination_hash(cfg, "final_merge"),
     } == fixture["hashes"]
 
 
@@ -313,13 +308,20 @@ def test_human_ids_and_honbu_template_tokens_are_pinned(tmp_path):
         render_template("{not.closed", values, context=ctx, registry=TemplateRegistry())
 
 
-def test_prediction_block_is_in_no_hashed_projection():
-    """Guard for the deliberate omission (design D2)."""
-    offenders = {cmd: blocks for cmd, blocks in ACTIVE_BLOCKS.items() if "prediction" in blocks}
-    assert offenders == {}, (
-        "prediction became hashed; that is a breaking identity change — bump the "
+def test_only_the_confidence_cutoff_of_prediction_is_hashed():
+    """Backend NMS stays declared-unhashed; only the input cutoff enters (infer/eval)."""
+    offenders = {
+        cmd: [b for b in blocks if b.startswith("prediction") and b != "prediction.confidence_threshold"]
+        for cmd, blocks in ACTIVE_BLOCKS.items()
+    }
+    assert all(not found for found in offenders.values()), (
+        "backend NMS became hashed; that is a breaking identity change — bump the "
         f"relevant hash version deliberately and update this test. Found: {offenders}"
     )
+    with_cutoff = {
+        cmd for cmd, blocks in ACTIVE_BLOCKS.items() if "prediction.confidence_threshold" in blocks
+    }
+    assert with_cutoff == {"infer", "eval"}
 
 
 def test_prediction_change_moves_no_identity(tmp_path):
@@ -351,7 +353,7 @@ def test_prediction_is_recorded_in_the_resolved_artifact(tmp_path):
         pass
     root = tmp_path / "run"
     doc = yaml.safe_load((root / "config" / "resolved.yaml").read_text())
-    assert doc["prediction"] == {"iou": 0.7, "agnostic_nms": False}
+    assert doc["prediction"] == {"confidence_threshold": 0.05, "iou": 0.7, "agnostic_nms": False}
     assert "prediction" in (root / "config" / "composed.yaml").read_text()
 
 

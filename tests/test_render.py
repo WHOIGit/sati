@@ -177,7 +177,7 @@ def test_stacked_artifacts_use_level_categories(tmp_path):
 def test_stacked_counts_pin_the_two_states_apart(tmp_path):
     cfg = _cfg(tmp_path, stack_below_fullres=True)
     inference, planned = _by_name(cfg, backend=DuplicateEchoBackend())
-    threshold = cfg.recombination.confidence_threshold
+    threshold = cfg.prediction.confidence_threshold
     filtered = [p for p in inference.slice_predictions if p.score >= threshold]
     assert len(planned["raw-levels-stacked"].boxes) == len(filtered)
     assert len(planned["levels-stacked"].boxes) == len(inference.level_detections)
@@ -207,7 +207,7 @@ def test_stacked_is_exactly_the_per_level_states_lifted(tmp_path):
 
 def test_raw_level_is_confidence_filtered_not_raw(tmp_path):
     cfg = _cfg(tmp_path)
-    low = 0.5 * cfg.recombination.confidence_threshold
+    low = 0.5 * cfg.prediction.confidence_threshold
     pixels = np.zeros((200, 300, 3), np.uint8)
     inference = infer_frame("frame-a", pixels, cfg, EchoBackend(score=low))
     planned = {
@@ -249,7 +249,7 @@ def test_box_counts_track_recombination_state(tmp_path):
     """
     cfg = _cfg(tmp_path, stack_below_fullres=True)
     inference, planned = _by_name(cfg, backend=DuplicateEchoBackend())
-    threshold = cfg.recombination.confidence_threshold
+    threshold = cfg.prediction.confidence_threshold
     for level in inference.plan.levels:
         expected_raw = sum(
             1
@@ -295,7 +295,7 @@ def test_coco_document_carries_score_and_canvas_geometry(tmp_path):
 def test_coco_categories_survive_an_empty_artifact(tmp_path):
     """The legend is declared, not derived, so colors are stable across runs."""
     cfg = _cfg(tmp_path)
-    low = 0.5 * cfg.recombination.confidence_threshold
+    low = 0.5 * cfg.prediction.confidence_threshold
     inference = infer_frame(
         "frame-a", np.zeros((200, 300, 3), np.uint8), cfg, EchoBackend(score=low)
     )
@@ -329,8 +329,8 @@ def test_rendering_is_absent_from_every_hash(tmp_path):
     assert config_hash(base, "infer") == config_hash(styled, "infer")
     assert preprocessing_hash(base.slicing) == preprocessing_hash(styled.slicing)
     for scope in ("level_merge", "final_merge"):
-        assert recombination_hash(base.recombination, scope) == recombination_hash(
-            styled.recombination, scope
+        assert recombination_hash(base, scope) == recombination_hash(
+            styled, scope
         )
     # including the resolved runtime digest the sidecar re-verifies against
     assert base.runtime.config_hash == styled.runtime.config_hash
@@ -562,3 +562,15 @@ def test_numbered_label_template_renders(tmp_path):
     plain_files = {p.name: p for p in _write(plain, tmp_path, "plain")[2]}
     labeled_files = _write(labeled, tmp_path, "labeled")[2]
     assert any(p.read_bytes() != plain_files[p.name].read_bytes() for p in labeled_files)
+
+
+def test_bypassed_stages_render_one_box_per_accepted_prediction(tmp_path):
+    cfg = _cfg(
+        tmp_path,
+        ["recombination.intra_level.enable_merge=false", "recombination.cross_level.enable_merge=false"],
+    )
+    inference, by_name = _by_name(cfg, backend=DuplicateEchoBackend())
+    accepted = [p for p in inference.slice_predictions if p.score >= cfg.prediction.confidence_threshold]
+    for level in inference.plan.levels:
+        assert len(by_name[f"raw-level-{level.index}"].boxes) == len(by_name[f"level-{level.index}"].boxes)
+    assert len(by_name["final"].boxes) == len(accepted)

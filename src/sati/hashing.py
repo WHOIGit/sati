@@ -14,11 +14,11 @@ from typing import Any, Literal
 from honbu import (
     ByteHash,
     FannedHash,
-    FieldHash,
     HashRegistry,
     SourceHash,
-    project_fields,
+    project_model,
 )
+from honbu.errors import DeclarationError
 from honbu.core.canonical import (
     canonical_bytes,
     canonical_text,
@@ -32,12 +32,12 @@ from sati.config_schemas import (
     AutoLevelPolicyConfig,
     CommandName,
     ModelConfig,
-    RecombinationConfig,
     RootConfig,
     SlicingConfig,
     StartThenGeometricLevelPolicyConfig,
+    effective_recombination_settings,
 )
-from sati.tiling import MERGE_STRATEGY_VERSIONS, merge_strategy
+from sati.recombination import ALGORITHM_NAME, ALGORITHM_VERSION
 
 # Source versions (`version` field inside each non-config hash source).
 # `config_hash` intentionally carries no version token (its identity is content).
@@ -47,9 +47,8 @@ TARGET_SCHEMA_HASH_VERSION = "2"
 CLASS_MAPPING_HASH_VERSION = "2"
 MODEL_CONFIG_HASH_VERSION = "3"
 PREPROCESSING_HASH_VERSION = "4"
-# Bumped to "5": prefer_whole_boxes and drop_tile_edge_boxes are now hashed
-# unconditionally rather than omitted when False.
-RECOMBINATION_HASH_VERSION = "5"
+# "6": covis_fusion v1 — input cutoff plus effective stage settings by row scope.
+RECOMBINATION_HASH_VERSION = "6"
 CHECKPOINT_HASH_VERSION = "1"
 MODEL_HASH_VERSION = "2"
 STRETCH_POLICY = "stretch-to-nominal-sharp-source/v2"
@@ -120,10 +119,14 @@ def prepared_dataset_id(prepared_digest: str) -> str:
 # `DIRECTIVE` on `RootConfig`: rendering is downstream observation and cannot
 # change detections, metrics, or result rows. Guarded by test.
 #
-# NOTE: `prediction` is intentionally absent from every entry below AND marked
-# `DIRECTIVE` on `RootConfig` (deliberate deferred decision from
-# `expose-backend-nms-params`). Values remain recorded in `config/resolved.yaml`.
-# Guarded by test.
+# NOTE: only `prediction.confidence_threshold` enters (infer/eval). Backend NMS
+# (`prediction.iou`, `prediction.agnostic_nms`) is marked `DIRECTIVE` and is
+# declared unhashed; values remain recorded in `config/resolved.yaml`. Guarded
+# by test.
+#
+# NOTE: `recombination` is never projected verbatim: `config_hash_source`
+# substitutes the effective-settings projection shared with `recombination_hash`
+# and hash inspection, so an inert descendant cannot move identity.
 #
 # NOTE: `experiment` is omitted here (and `experiment.name` is `DIRECTIVE`),
 # and `training.device` is `DIRECTIVE`, so neither enters `config_hash`.
@@ -136,32 +139,44 @@ ACTIVE_BLOCKS: dict[CommandName, tuple[str, ...]] = {
         "runtime",
         "data",
         "slicing",
+        "prediction.confidence_threshold",
         "recombination",
         "evaluation",
         "results",
     ),
-    "infer": ("task", "runtime", "slicing", "recombination", "results"),
+    "infer": (
+        "task",
+        "runtime",
+        "slicing",
+        "prediction.confidence_threshold",
+        "recombination",
+        "results",
+    ),
     "export": ("task", "runtime"),
 }
 
 # Retained alias for unhashed-block guard tests.
 _ACTIVE_BLOCKS = ACTIVE_BLOCKS
 
-CONFIG_HASH_SPEC = FieldHash(
-    name="config_hash",
-    include=ACTIVE_BLOCKS,
-    version=None,
-)
+_EFFECTIVE_BLOCKS = frozenset({"recombination"})
 
 
-def config_hash_source(cfg: RootConfig, command: CommandName) -> dict[str, Any]:
+def config_hash_source(cfg: RootConfig, command: CommandName | None) -> dict[str, Any]:
     """Bare, command-aware projection of the config's pure behavioral fields.
 
-    Delegates directly to Honbu's :func:`project_fields` over
-    :data:`CONFIG_HASH_SPEC`, stripping ``PortablePath``, ``DIRECTIVE``,
-    ``DERIVED``, and ``TEMPLATED`` fields automatically.
+    Plain blocks go through Honbu's :func:`project_model`, which strips
+    ``PortablePath``, ``DIRECTIVE``, ``DERIVED`` and ``TEMPLATED`` fields.
+    ``recombination`` is replaced by its effective-settings projection.
     """
-    return project_fields(CONFIG_HASH_SPEC, {"config": cfg, "command": command})
+    if command is None:
+        raise DeclarationError("config_hash is command-scoped; no command given")
+    include = ACTIVE_BLOCKS[command]
+    source = project_model(cfg, include=[p for p in include if p not in _EFFECTIVE_BLOCKS])
+    if "recombination" in include:
+        source["recombination"] = effective_recombination_settings(
+            cfg.recombination, "final_merge"
+        )
+    return source
 
 
 def config_hash_full_source(cfg: RootConfig, command: CommandName) -> dict[str, Any]:
@@ -170,6 +185,14 @@ def config_hash_full_source(cfg: RootConfig, command: CommandName) -> dict[str, 
 
 def config_hash(cfg: RootConfig, command: CommandName) -> str:
     return hash_source(config_hash_source(cfg, command))
+
+
+CONFIG_HASH_SPEC = SourceHash(
+    name="config_hash",
+    build=lambda ctx: config_hash_source(ctx["config"], ctx.get("command")),
+    reads_inputs=False,
+    versioned=False,
+)
 
 
 def target_schema_hash_full_source(cfg: RootConfig) -> dict[str, Any]:
@@ -260,59 +283,30 @@ def preprocessing_hash(
     return hash_source(preprocessing_hash_full_source(slicing, level_stack_wh))
 
 
-def recombination_hash_full_source(
-    recombination: RecombinationConfig,
-    scope: Literal["level_merge", "final_merge"],
-    *,
-    strategy_name: str | None = None,
-    strategy_version: int | None = None,
-) -> dict[str, Any]:
-    """Scope-aware source: within-level params on ``level_merge``, both on ``final_merge``.
+RecombinationScope = Literal["level_merge", "final_merge"]
 
-    ``prefer_whole_boxes`` (both scopes) and ``drop_tile_edge_boxes``
-    (``final_merge`` only) are hashed unconditionally.
+
+def recombination_hash_full_source(cfg: RootConfig, scope: RecombinationScope) -> dict[str, Any]:
+    """Scoped ``covis_fusion`` identity.
+
+    ``level_merge`` covers the input cutoff and effective ``intra_level``;
+    ``final_merge`` adds effective ``cross_level``. The cutoff is present even
+    with both stages bypassed, because it filters their inputs.
     """
-    if strategy_name is None:
-        strategy_name, resolved_version = merge_strategy(recombination)
-        if strategy_version is None:
-            strategy_version = resolved_version
-    elif strategy_version is None:
-        strategy_version = MERGE_STRATEGY_VERSIONS[strategy_name]
-    params: dict[str, Any] = {
-        "confidence_threshold": recombination.confidence_threshold,
-        "class_agnostic": recombination.class_agnostic,
-        "match_metric": recombination.match_metric,
-        "max_merge_growth": recombination.max_merge_growth,
-        "within_level_threshold": recombination.within_level_threshold,
-        "prefer_whole_boxes": recombination.prefer_whole_boxes,
-    }
-    if scope == "final_merge":
-        params["cross_level_threshold"] = recombination.cross_level_threshold
-        params["drop_tile_edge_boxes"] = recombination.drop_tile_edge_boxes
     return {
         "version": RECOMBINATION_HASH_VERSION,
-        "strategy": strategy_name,
-        "strategy_version": strategy_version,
+        "strategy": ALGORITHM_NAME,
+        "strategy_version": ALGORITHM_VERSION,
         "scope": scope,
-        "params": params,
+        "params": {
+            "prediction": {"confidence_threshold": cfg.prediction.confidence_threshold},
+            **effective_recombination_settings(cfg.recombination, scope),
+        },
     }
 
 
-def recombination_hash(
-    recombination: RecombinationConfig,
-    scope: Literal["level_merge", "final_merge"],
-    *,
-    strategy_name: str | None = None,
-    strategy_version: int | None = None,
-) -> str:
-    return hash_source(
-        recombination_hash_full_source(
-            recombination,
-            scope,
-            strategy_name=strategy_name,
-            strategy_version=strategy_version,
-        )
-    )
+def recombination_hash(cfg: RootConfig, scope: RecombinationScope) -> str:
+    return hash_source(recombination_hash_full_source(cfg, scope))
 
 
 def dataset_hash_full_source(
@@ -472,12 +466,8 @@ HASH_REGISTRY = HashRegistry(
         FannedHash(
             name="recombination_hash",
             build=lambda ctx: {
-                "level_merge": recombination_hash_full_source(
-                    ctx["config"].recombination, "level_merge"
-                ),
-                "final_merge": recombination_hash_full_source(
-                    ctx["config"].recombination, "final_merge"
-                ),
+                "level_merge": recombination_hash_full_source(ctx["config"], "level_merge"),
+                "final_merge": recombination_hash_full_source(ctx["config"], "final_merge"),
             },
             reads_inputs=False,
         ),

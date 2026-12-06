@@ -1,11 +1,10 @@
 # @package _global_
-# combo1b/default: yolo26m at start_scale 0.4, with the packaged recombination
-# defaults (intersection-over-smaller at 0.8, class-agnostic, suppression).
+# combo1b/default: yolo26m at start_scale 0.4, with the packaged covis_fusion
+# recombination defaults (class-agnostic, both stages enabled).
 #
 # Trains its own checkpoint — model and slicing both differ from combo1, so
-# combo1's prepared product and checkpoint do not carry over. The controlled
-# comparison this arm anchors is combo1b/default -> combo1b/greedy_nmm, which
-# isolates MERGING; against combo1 it is not single-variable.
+# combo1's prepared product and checkpoint do not carry over; against combo1 it
+# is not a single-variable comparison.
 #
 # Reuses combo1's split file rather than copying it: a copy could drift.
 
@@ -62,18 +61,9 @@ training:
     hsv_s: 0.2
     hsv_v: 0.2
 
-recombination:
-  method: nms
-  match_metric: intersection_over_smaller
-  within_level_threshold: 0.8
-  cross_level_threshold: 0.8
-  max_merge_growth: 8.0
+prediction:
   confidence_threshold: 0.05
-  class_agnostic: true
 
-# Overlays for this arm (infer-render-artifacts). Rendering contributes to no hash,
-# so enabling it here keeps every identity provably equal to the arm it is compared
-# against -- the whole point of turning it on inside a controlled A/B.
 rendering:
   enabled: true
   style_config: src/sati/config_defaults/rendering/style.toml

@@ -1,10 +1,10 @@
 # @package _global_
 # Ichthyolith standard (Sidney, 2026-11-19), see ICHTHYOLITH-STANDARD.md:
 # yolo26s, level 1 at 1/3 scale then /3 per level, 10% overlap, class-agnostic
-# intersection-over-smaller 0.8 merging with prefer_whole_boxes, and final
-# boxes still cut by a tile border dropped. Overlays: final state only,
-# numbered labels "007T:0.93" (render.numbered.toml).
-# Matches run 2026-11-18_ff-223_sati-s_1-3 + the 2026-11-19 merge settings.
+# covis_fusion with packaged defaults, and finals still strictly cut by an
+# interior tile border removed. Overlays: final state only, numbered labels
+# "007T:0.93" (render.numbered.toml). Training matches run
+# 2026-11-18_ff-223_sati-s_1-3.
 
 defaults:
   - sati_third
@@ -18,13 +18,13 @@ training:
   batch: 16
 
 recombination:
-  method: nms
-  match_metric: intersection_over_smaller
-  within_level_threshold: 0.8
-  cross_level_threshold: 0.8
-  class_agnostic: true
-  prefer_whole_boxes: true
-  drop_tile_edge_boxes: true
+  # Standard: packaged covis_fusion defaults, class-agnostic in both stages,
+  # strict-cut finals removed (cross_level.enable_unresolved_cut_removal).
+  intra_level:
+    class_agnostic: true
+  cross_level:
+    class_agnostic: true
+    enable_unresolved_cut_removal: true
 
 rendering:
   style_config: configs/experiment/v1/coco_2026_11_18/render.numbered.toml

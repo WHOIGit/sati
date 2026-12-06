@@ -22,7 +22,7 @@ from sati.config_loader import (
     packaged_defaults_dir,
     resolve_configuration,
 )
-from sati.config_schemas import RootConfig
+from sati.config_schemas import RecombinationConfig, RootConfig
 from sati.hashing import (
     model_config_hash,
     preprocessing_hash,
@@ -240,7 +240,7 @@ def test_local_configs_shadow_packaged_fragment(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     cfg = _resolve(base_dir=tmp_path)
     assert cfg.slicing.nominal_slice_size == 512
-    assert cfg.recombination.within_level_threshold == 0.8
+    assert cfg.recombination.intra_level.covis_iou_threshold == 0.5
 
 
 def test_positional_config_lookup_resolves_shadowed_and_refuses_ambiguity(tmp_path, monkeypatch):
@@ -357,33 +357,94 @@ def test_no_unmarked_path_fields():
     assert unmarked_path_fields(RootConfig) == ()
 
 
-def test_renamed_recombination_thresholds_reject_old_names(tmp_path):
+@pytest.mark.parametrize(
+    "override",
+    [
+        "recombination.method=nms",
+        "recombination.max_merge_growth=8.0",
+        "recombination.within_level_threshold=0.5",
+        "recombination.prefer_whole_boxes=true",
+        "recombination.confidence_threshold=0.1",
+        "+recombination.method=nms",
+        "+recombination.max_merge_growth=8.0",
+    ],
+)
+def test_retired_recombination_keys_are_rejected(tmp_path, override):
     with pytest.raises(Exception):
-        _resolve(["recombination.within_level_iou=0.5"], base_dir=tmp_path)
-    with pytest.raises(Exception):
-        _resolve(["recombination.cross_level_iou=0.5"], base_dir=tmp_path)
+        _resolve([override], base_dir=tmp_path)
 
 
-def test_recombination_defaults_are_match_first(tmp_path):
+def test_recombination_defaults_are_covis_fusion(tmp_path):
     cfg = _resolve(base_dir=tmp_path)
     rec = cfg.recombination
-    assert rec.method == "nms"
-    assert rec.match_metric == "intersection_over_smaller"
-    assert (rec.within_level_threshold, rec.cross_level_threshold) == (0.8, 0.8)
-    assert rec.max_merge_growth == 8.0
-    assert rec.class_agnostic is True
+    assert set(type(rec).model_fields) == {"intra_level", "cross_level"}
+    assert rec == RecombinationConfig()
+    assert cfg.prediction.confidence_threshold == 0.05
+    intra, cross = rec.intra_level, rec.cross_level
+    switches = {
+        stage_name: [n for n in type(stage).model_fields if n.startswith("enable_")]
+        for stage_name, stage in (("intra", intra), ("cross", cross))
+    }
+    assert (len(switches["intra"]), len(switches["cross"])) == (12, 15)
+    assert all(getattr(intra, n) for n in switches["intra"])
+    assert all(getattr(cross, n) for n in switches["cross"])
+    assert (intra.covis_iou_threshold, cross.covis_iou_threshold) == (0.50, 0.45)
+    assert (intra.verify_covis_iou, cross.verify_covis_iou) == (0.40, 0.35)
+    assert cross.iou_threshold == 0.45 and cross.cut_tolerance_px == 2.5
+    assert intra.class_agnostic and cross.class_agnostic
 
 
-def test_max_merge_growth_cannot_shrink_a_box(tmp_path):
+def test_nested_stage_overrides_compose(tmp_path):
+    cfg = _resolve(
+        [
+            "recombination.cross_level.enable_merge=false",
+            "recombination.intra_level.seam_tolerance.min_px=10",
+            "prediction.confidence_threshold=0.2",
+        ],
+        base_dir=tmp_path,
+    )
+    assert cfg.recombination.cross_level.enable_merge is False
+    assert cfg.recombination.intra_level.seam_tolerance.min_px == 10
+    assert cfg.prediction.confidence_threshold == 0.2
+
+
+def test_cross_field_relations_apply_only_to_active_consumers(tmp_path):
     with pytest.raises(ValidationError):
-        _resolve(["recombination.max_merge_growth=0.9"], base_dir=tmp_path)
+        _resolve(["recombination.cross_level.verify_covis_iou=0.9"], base_dir=tmp_path)
+    with pytest.raises(ValidationError):
+        _resolve(["recombination.intra_level.corner_min_1d_iou=0.9"], base_dir=tmp_path)
+    with pytest.raises(ValidationError):
+        _resolve(["recombination.cross_level.cut_tolerance_px=20"], base_dir=tmp_path)
+    with pytest.raises(ValidationError):
+        _resolve(["recombination.intra_level.seam_tolerance.min_px=40"], base_dir=tmp_path)
+    # Inert under a bypassed parent: accepted, recorded, not validated.
+    cfg = _resolve(
+        [
+            "recombination.cross_level.enable_cluster_verification=false",
+            "recombination.cross_level.verify_covis_iou=0.9",
+            "recombination.intra_level.enable_sliver_rescue=false",
+            "recombination.intra_level.corner_min_1d_iou=0.9",
+            "recombination.cross_level.enable_unresolved_cut_removal=false",
+            "recombination.cross_level.cut_tolerance_px=20",
+        ],
+        base_dir=tmp_path,
+    )
+    assert cfg.recombination.cross_level.verify_covis_iou == 0.9
+    # A bypassed stage accepts enabled child flags and otherwise-invalid children.
+    cfg = _resolve(
+        [
+            "recombination.intra_level.enable_merge=false",
+            "recombination.intra_level.verify_covis_iou=0.9",
+        ],
+        base_dir=tmp_path,
+    )
+    assert cfg.recombination.intra_level.enable_overlap_matching is True
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _ARMS = {
     "combo1": "configs/experiment/v1/combo1/default.yaml",
     "combo1b": "configs/experiment/v1/combo1b/default.yaml",
-    "combo1b_nmm": "configs/experiment/v1/combo1b/greedy_nmm.yaml",
 }
 
 
@@ -397,51 +458,35 @@ def _arm(name):
     return res.config
 
 
-def _compat(cfg):
-    return (
-        model_config_hash(cfg.model),
-        preprocessing_hash(cfg.slicing),
-        target_schema_hash(cfg),
-    )
-
-
-def test_combo1b_pair_is_a_controlled_merge_ablation():
-    default, greedy = _arm("combo1b"), _arm("combo1b_nmm")
-
-    assert _compat(default) == _compat(greedy)
-    assert (default.data.source.uri, default.data.source.split_file) == (
-        greedy.data.source.uri,
-        greedy.data.source.split_file,
-    )
-    for scope in ("level_merge", "final_merge"):
-        assert recombination_hash(default.recombination, scope) != recombination_hash(
-            greedy.recombination, scope
-        ), scope
-
-
 def test_combo1_is_deliberately_not_compatible_with_combo1b():
     combo1, combo1b = _arm("combo1"), _arm("combo1b")
 
     assert model_config_hash(combo1.model) != model_config_hash(combo1b.model)
     assert preprocessing_hash(combo1.slicing) != preprocessing_hash(combo1b.slicing)
     assert target_schema_hash(combo1) == target_schema_hash(combo1b)
-
-
-def test_all_arms_share_dataset_and_move_recombination_identity():
-    arms = {name: _arm(name) for name in _ARMS}
-
-    assert len({(c.data.source.uri, c.data.source.split_file) for c in arms.values()}) == 1
-
+    # combo1 keeps class-aware matching; combo1b uses the packaged defaults.
+    assert combo1b.recombination == RecombinationConfig()
+    assert combo1.recombination.intra_level.class_agnostic is False
     for scope in ("level_merge", "final_merge"):
-        digests = {
-            name: recombination_hash(cfg.recombination, scope)
-            for name, cfg in arms.items()
-        }
-        assert len(set(digests.values())) == 3, (scope, digests)
+        assert recombination_hash(combo1, scope) != recombination_hash(combo1b, scope)
 
-    base, nmm = arms["combo1b"].recombination, arms["combo1b_nmm"].recombination
-    assert base.method == "nms" and nmm.method == "greedy_nmm"
-    assert base.model_dump(exclude={"method"}) == nmm.model_dump(exclude={"method"})
+
+_AUTHORED = sorted((_REPO_ROOT / "configs" / "experiment").rglob("*.yaml"))
+
+
+@pytest.mark.parametrize("path", _AUTHORED, ids=lambda p: str(p.relative_to(_REPO_ROOT)))
+def test_authored_experiments_compose_and_replay(path, tmp_path):
+    _, res, _ = resolve_configuration(
+        command="infer", config_file=path, base_dir=_REPO_ROOT, for_inspection=True
+    )
+    cfg = res.config
+    replayed = RootConfig.model_validate(cfg.model_dump(mode="json"))
+    assert replayed.recombination == cfg.recombination
+    assert replayed.prediction == cfg.prediction
+
+
+def test_retired_greedy_arm_is_gone():
+    assert not (_REPO_ROOT / "configs/experiment/v1/combo1b/greedy_nmm.yaml").exists()
 
 
 def test_pre_resolve_wraps_validation_error_as_refusal(tmp_path):

@@ -1,5 +1,16 @@
 """Public SATI configuration contract."""
 
+from sati.config_schemas.recombination import (
+    ClassVotingMode,
+    CrossLevelConfig,
+    CutOnlyPerpMode,
+    EdgeFusionMode,
+    IntraLevelConfig,
+    ScoreAggregationMode,
+    SeamToleranceConfig,
+    effective_recombination_settings,
+    effective_stage_settings,
+)
 from sati.config_schemas.root import (
     DERIVED,
     DIRECTIVE,
@@ -48,6 +59,15 @@ from sati.config_schemas.root import (
 )
 
 __all__ = [
+    "ClassVotingMode",
+    "CrossLevelConfig",
+    "CutOnlyPerpMode",
+    "EdgeFusionMode",
+    "IntraLevelConfig",
+    "ScoreAggregationMode",
+    "SeamToleranceConfig",
+    "effective_recombination_settings",
+    "effective_stage_settings",
     "DERIVED",
     "DIRECTIVE",
     "IDENTITY",

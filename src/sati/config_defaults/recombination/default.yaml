@@ -1,9 +1,71 @@
-method: nms
-match_metric: intersection_over_smaller
-within_level_threshold: 0.8
-cross_level_threshold: 0.8
-max_merge_growth: 8.0
-confidence_threshold: 0.05
-class_agnostic: true
-prefer_whole_boxes: false
-drop_tile_edge_boxes: false
+# covis_fusion v1 (the only recombination algorithm; its name is provenance).
+# Each stage reads only its own block. Every enable_* switch defaults to true;
+# disabling a parent makes its descendants inert (and absent from hashes).
+# The input confidence cutoff lives at prediction.confidence_threshold.
+intra_level:
+  enable_merge: true
+  class_agnostic: true
+  enable_same_slice_matching: true
+  enable_overlap_matching: true
+  enable_boundary_extension_check: true
+  enable_sliver_rescue: true
+  enable_transitive_stitching: true
+  enable_exclusivity_check: true
+  enable_cluster_verification: true
+  enable_edge_fusion: true
+  enable_whole_geometry_preference: true
+  enable_class_voting: true
+  enable_score_aggregation: true
+  same_slice_iou_threshold: 0.70
+  covis_iou_threshold: 0.50
+  min_covis_dim_px: 3.0
+  seam_tolerance:
+    rel_box_fraction: 0.15
+    min_px: 14.0
+    max_px: 32.0
+  sliver_ios_threshold: 0.80
+  perp_axis_1d_iou: 0.60
+  corner_min_1d_iou: 0.45
+  verify_covis_iou: 0.40
+  edge_fusion_mode: weighted_mean
+  cut_only_perp_mode: fuse_uncut
+  class_voting_mode: whole_weighted
+  score_aggregation_mode: max_whole_preferred
+cross_level:
+  enable_merge: true
+  class_agnostic: true
+  enable_whole_box_matching: true
+  enable_cut_bridging: true
+  enable_boundary_extension_check: true
+  enable_sliver_rescue: true
+  enable_diagonal_cut_absorption: true
+  enable_transitive_stitching: true
+  enable_exclusivity_check: true
+  enable_cluster_verification: true
+  enable_edge_fusion: true
+  enable_whole_geometry_preference: true
+  enable_resolution_weighting: true
+  enable_class_voting: true
+  enable_score_aggregation: true
+  enable_unresolved_cut_removal: true
+  iou_threshold: 0.45
+  covis_iou_threshold: 0.45
+  min_covis_dim_px: 3.0
+  cut_tolerance_px: 2.5
+  seam_tolerance:
+    rel_box_fraction: 0.15
+    min_px: 14.0
+    max_px: 32.0
+  sliver_ios_threshold: 0.80
+  perp_axis_1d_iou: 0.60
+  corner_min_1d_iou: 0.45
+  diagonal_ios_threshold: 0.85
+  cut_axis_1d_iou: 0.70
+  require_outer_perp_edge: true
+  verify_covis_iou: 0.35
+  edge_fusion_mode: weighted_mean
+  resolution_weight_power: 2.0
+  finest_whole_level_only: false
+  class_voting_mode: whole_weighted
+  class_resolution_power: 0.0
+  score_aggregation_mode: max_whole_preferred
