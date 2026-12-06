@@ -46,43 +46,35 @@ SATI SHALL use only `covis_fusion`. Its strict recombination config SHALL contai
 - **WHEN** an authored or replayed config supplies `recombination.method` or a legacy growth bound
 - **THEN** strict validation rejects the obsolete fields.
 
-### Requirement: Independent ablation switches
-Each stage SHALL expose the following boolean controls, defaulting to true. Disabling one rule SHALL yield the behavior below. A disabled parent makes subordinate options inert. Comparing enabled rules against the same inputs SHALL use deterministic edge and member ordering.
+### Requirement: Stage controls and disabling values
+Each stage SHALL support the following controls in deterministic comparisons on the same inputs. Matching, seam rescue, transitive stitching, exclusivity, verification and whole-geometry preference are built into each applicable stage.
 
-#### Scenario: Isolate one substep
-- **WHEN** the named control is disabled in the indicated stage with its parent active
-- **THEN** that stage exhibits the corresponding behavior below.
+#### Scenario: Select a stage control
+- **WHEN** a stage uses a setting in the table
+- **THEN** its behavior follows the corresponding row.
 
-| Scope | Control | Disabled behavior |
+| Scope | Setting | Effect |
 |---|---|---|
-| Both | `enable_merge` | Pass through each accepted observation in the target coordinate space. |
-| Intra | `enable_same_slice_matching` | Skip same-slice duplicate edges. |
-| Intra | `enable_overlap_matching` | Skip edges between different slices. |
-| Cross | `enable_whole_box_matching` | Skip whole-to-whole edges. |
-| Cross | `enable_cut_bridging` | Skip edges involving a seam-cut member, including diagonal absorption. |
-| Both | `enable_boundary_extension_check` | Omit the boundary-extension veto. Rescue still requires positive seam evidence. |
-| Both | `enable_sliver_rescue` | Omit the sliver exception from matching and verification. |
-| Cross | `enable_diagonal_cut_absorption` | Omit the diagonal exception from matching and verification. |
-| Both | `enable_transitive_stitching` | Accept disjoint direct pairs only, in edge order. |
-| Both | `enable_exclusivity_check` | Skip component conflict checks. Pair eligibility still applies. |
-| Both | `enable_cluster_verification` | Skip the proposed cluster's member-by-member geometry check. |
-| Both | `enable_edge_fusion` | Copy the highest-score geometry-eligible member's box, with stable ties. |
-| Both | `enable_whole_geometry_preference` | Include cut members in the geometry pool. Per-side eligibility still applies during fusion. |
-| Cross | `enable_resolution_weighting` | Use unit resolution factors for geometry. |
-| Both | `enable_class_voting` | Select the highest-score member's class, with stable ties. |
-| Both | `enable_score_aggregation` | Take the maximum input score in the cluster. |
-| Cross | `enable_unresolved_cut_removal` | Emit strict-cut finals alongside whole finals. |
+| Both | `enable_merge=false` | Bypass the stage and preserve each accepted observation. |
+| Both | `class_agnostic=false` | Only equal input classes can match. |
+| Intra | `same_slice_iou_threshold=1.0` | Only identical boxes can match within a slice. |
+| Both | `edge_fusion_mode=best_single` | Select the highest-weight eligible coordinate for each edge. |
+| Intra | `cut_only_perp_mode=fuse_uncut` | Apply ordinary per-side fusion on the perpendicular axis of a cut-only cluster. |
+| Both | `class_voting_mode=max_score` | Use the highest-scoring member's class. |
+| Both | `score_aggregation_mode=max` | Use the maximum score across all members. |
+| Cross | `resolution_weight_power=0` | Give geometry weights no resolution factor. |
+| Cross | `enable_unresolved_cut_removal=false` | Keep strictly cut finals. |
 
-#### Scenario: Independent geometry and class
-- **WHEN** edge fusion is disabled and voting is enabled
-- **THEN** geometry comes from one eligible member and the voted class can differ from that member's class.
-
-#### Scenario: Isolate transitive stitching
-- **WHEN** edges link A to B and B to C, and transitive stitching is disabled
-- **THEN** at most one pair merges and the third observation survives as a singleton before any final cut removal.
+#### Scenario: Disable resolution weighting
+- **WHEN** the cross-level stage uses weighted mean geometry and resolution power zero
+- **THEN** the eligible coordinates are weighted by score alone.
 
 ### Requirement: Viewport matching and constrained stitching
-Intra-level pairs SHALL match by same-slice IoU or viewport-clipped IoU with minimum visible dimensions, boundary consistency and optional sliver rescue. Cross-level pairs SHALL match by full-resolution IoU for whole pairs or co-visible overlap for cut pairs, with optional guarded diagonal absorption. Every path SHALL require positive intersection and inclusive thresholds. Enabled exclusivity and verification checks SHALL guard every proposed union.
+Intra-level pairs SHALL match by same-slice IoU or viewport-clipped IoU with minimum visible dimensions, boundary consistency and sliver rescue. Cross-level pairs SHALL match by full-resolution IoU for whole pairs or co-visible overlap for cut pairs, with guarded diagonal absorption. Every path SHALL require positive intersection and inclusive thresholds. Exclusivity and verification checks SHALL guard every proposed union.
+
+#### Scenario: Independent cluster verification
+- **WHEN** a stage proposes a union, even with a zero matching threshold
+- **THEN** each member must meet its fixed viewport-clipped verification IoU (0.40 intra-level, 0.30 cross-level) or qualify for a seam rescue.
 
 #### Scenario: Candidate enumeration is exact
 - **WHEN** spatial indexing and exhaustive enumeration process the same observations

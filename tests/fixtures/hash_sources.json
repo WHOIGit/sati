@@ -160,7 +160,7 @@
     "level_recombination": {
       "version": "7",
       "strategy": "covis_fusion",
-      "strategy_version": 2,
+      "strategy_version": 3,
       "scope": "level_merge",
       "params": {
         "prediction": {
@@ -181,7 +181,7 @@
     "final_recombination": {
       "version": "7",
       "strategy": "covis_fusion",
-      "strategy_version": 2,
+      "strategy_version": 3,
       "scope": "final_merge",
       "params": {
         "prediction": {
@@ -220,8 +220,8 @@
     "class_mapping": "{\"classes\":[{\"index\":0,\"name\":\"ring\"},{\"index\":1,\"name\":\"spiral\"}],\"version\":\"2\"}",
     "model": "{\"model\":{\"architecture\":{\"name\":\"yolo26n\",\"source\":\"ultralytics\"},\"input_shape\":[1024,1024],\"num_classes\":3},\"version\":\"3\"}",
     "preprocessing": "{\"image_format\":\"png\",\"level_policy\":{\"downsample_factor\":2.0,\"kind\":\"auto\"},\"level_stack\":null,\"max_levels\":null,\"nominal_slice_size\":1024,\"overlap_ratio\":0.1,\"stretch_policy\":\"stretch-to-nominal-sharp-source/v2\",\"version\":\"4\"}",
-    "level_recombination": "{\"params\":{\"intra_level\":{\"class_agnostic\":true,\"class_voting_mode\":\"whole_weighted\",\"covis_iou_threshold\":0.5,\"cut_only_perp_mode\":\"envelope\",\"edge_fusion_mode\":\"weighted_mean\",\"enable_merge\":true,\"same_slice_iou_threshold\":0.6,\"score_aggregation_mode\":\"max_whole_preferred\"},\"prediction\":{\"confidence_threshold\":0.05}},\"scope\":\"level_merge\",\"strategy\":\"covis_fusion\",\"strategy_version\":2,\"version\":\"7\"}",
-    "final_recombination": "{\"params\":{\"cross_level\":{\"class_agnostic\":true,\"class_voting_mode\":\"whole_weighted\",\"covis_iou_threshold\":0.35,\"cut_tolerance_px\":2.5,\"edge_fusion_mode\":\"weighted_mean\",\"enable_merge\":true,\"enable_unresolved_cut_removal\":true,\"iou_threshold\":0.45,\"resolution_weight_power\":0.5,\"score_aggregation_mode\":\"max_whole_preferred\"},\"intra_level\":{\"class_agnostic\":true,\"class_voting_mode\":\"whole_weighted\",\"covis_iou_threshold\":0.5,\"cut_only_perp_mode\":\"envelope\",\"edge_fusion_mode\":\"weighted_mean\",\"enable_merge\":true,\"same_slice_iou_threshold\":0.6,\"score_aggregation_mode\":\"max_whole_preferred\"},\"prediction\":{\"confidence_threshold\":0.05}},\"scope\":\"final_merge\",\"strategy\":\"covis_fusion\",\"strategy_version\":2,\"version\":\"7\"}"
+    "level_recombination": "{\"params\":{\"intra_level\":{\"class_agnostic\":true,\"class_voting_mode\":\"whole_weighted\",\"covis_iou_threshold\":0.5,\"cut_only_perp_mode\":\"envelope\",\"edge_fusion_mode\":\"weighted_mean\",\"enable_merge\":true,\"same_slice_iou_threshold\":0.6,\"score_aggregation_mode\":\"max_whole_preferred\"},\"prediction\":{\"confidence_threshold\":0.05}},\"scope\":\"level_merge\",\"strategy\":\"covis_fusion\",\"strategy_version\":3,\"version\":\"7\"}",
+    "final_recombination": "{\"params\":{\"cross_level\":{\"class_agnostic\":true,\"class_voting_mode\":\"whole_weighted\",\"covis_iou_threshold\":0.35,\"cut_tolerance_px\":2.5,\"edge_fusion_mode\":\"weighted_mean\",\"enable_merge\":true,\"enable_unresolved_cut_removal\":true,\"iou_threshold\":0.45,\"resolution_weight_power\":0.5,\"score_aggregation_mode\":\"max_whole_preferred\"},\"intra_level\":{\"class_agnostic\":true,\"class_voting_mode\":\"whole_weighted\",\"covis_iou_threshold\":0.5,\"cut_only_perp_mode\":\"envelope\",\"edge_fusion_mode\":\"weighted_mean\",\"enable_merge\":true,\"same_slice_iou_threshold\":0.6,\"score_aggregation_mode\":\"max_whole_preferred\"},\"prediction\":{\"confidence_threshold\":0.05}},\"scope\":\"final_merge\",\"strategy\":\"covis_fusion\",\"strategy_version\":3,\"version\":\"7\"}"
   },
   "hashes": {
     "config": "sha256:151abd5a95a1ed20d16e2f5d3e131ce7a28e4464725707f99319011db752399a",
@@ -231,7 +231,7 @@
     "class_mapping": "sha256:7d6609b65b4bb3342b180f7008d5c9e6c3e9aafc411ba65725c65ec668fbbd84",
     "model": "sha256:fdebd6e9a709e5a960a20ade007980fb1b7af08c68b80d146dc70772d126f80c",
     "preprocessing": "sha256:ba65e08a141229d37220519c6236f8eba3aa8e194617ec25e534f1270372e037",
-    "level_recombination": "sha256:93df34e5ab490578466bbb2d75fb00a0983ae05a00741d135d4a9bd897ee6bcf",
-    "final_recombination": "sha256:6b50b6008523f28ca1043a9c2ba83f04581bcc19bc89c21cb493e581c7fd5ec1"
+    "level_recombination": "sha256:4ea768b42d597ec526cc2a6f209a8bbc1e17bdd30003a6f3d57f322aa8f86f0c",
+    "final_recombination": "sha256:72ad4e76cd3262c161d0157790fae5a5bdf0570d2f43c3e3f655306ed3d489d0"
   }
 }

@@ -2,7 +2,7 @@
 
 Only empirically impactful knobs are exposed in user-facing config; dormant or
 flat guard parameters (seam tolerance, sliver rescue, diagonal cut absorption,
-boundary extension check, cluster verification ratio, exclusivity, and whole
+boundary extension check, cluster verification thresholds, exclusivity, and whole
 geometry preference) are fixed internal constants in :mod:`sati.recombination`.
 
 Feature-disabling values (no redundant ``enable_*`` wrappers):
@@ -96,18 +96,18 @@ def effective_stage_settings(stage: _StageCommon) -> dict[str, Any]:
 
     A bypassed stage is ``{"enable_merge": False}`` alone. When Stage 2 runs
     with ``enable_unresolved_cut_removal=False``, ``cut_tolerance_px`` is inert
-    and omitted from the projection.
+    and omitted. Class-aware stages also omit the voting mode.
     """
     if not stage.enable_merge:
         return {"enable_merge": False}
-    if isinstance(stage, IntraLevelConfig):
-        return stage.model_dump(mode="json")
-    if isinstance(stage, CrossLevelConfig):
-        out = stage.model_dump(mode="json")
-        if not stage.enable_unresolved_cut_removal:
-            out.pop("cut_tolerance_px", None)
-        return out
-    raise TypeError(f"unsupported stage config: {type(stage).__name__}")
+    if not isinstance(stage, (IntraLevelConfig, CrossLevelConfig)):
+        raise TypeError(f"unsupported stage config: {type(stage).__name__}")
+    out = stage.model_dump(mode="json")
+    if not stage.class_agnostic:
+        del out["class_voting_mode"]
+    if isinstance(stage, CrossLevelConfig) and not stage.enable_unresolved_cut_removal:
+        del out["cut_tolerance_px"]
+    return out
 
 
 def effective_recombination_settings(

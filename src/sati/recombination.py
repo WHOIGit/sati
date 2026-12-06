@@ -9,8 +9,8 @@ target coordinate space and carrying its provenance.
 
 Per stage: candidate pairs are enumerated (spatial sweep, or exhaustively as a
 test oracle — both yield identical output), scored by the enabled matching
-rules, sorted, and accepted greedily into clusters subject to the optional
-transitivity, exclusivity and verification guards. Each cluster then resolves
+rules, sorted, and accepted greedily into clusters subject to exclusivity and
+verification checks. Each cluster then resolves
 one box, one class and one score.
 
 Coordinates are top-left origin, half-open ``xyxy``. Tolerances are authored in
@@ -33,7 +33,7 @@ from sati.config_schemas.recombination import (
 from sati.tiling import Box, FramePlan, SliceSpec, box_area, box_iou
 
 ALGORITHM_NAME = "covis_fusion"
-ALGORITHM_VERSION = 2
+ALGORITHM_VERSION = 3
 
 # Side order everywhere: left, top, right, bottom.
 LEFT, TOP, RIGHT, BOTTOM = 0, 1, 2, 3
@@ -52,7 +52,8 @@ _SLIVER_PERP_AXIS_1D_IOU = 0.60
 _SLIVER_CORNER_MIN_1D_IOU = 0.45
 _DIAGONAL_IOS_THRESHOLD = 0.85
 _DIAGONAL_CUT_AXIS_1D_IOU = 0.70
-_VERIFY_COVIS_RATIO = 0.80
+_INTRA_VERIFY_IOU = 0.40
+_CROSS_VERIFY_IOU = 0.30
 
 
 @dataclass(frozen=True)
@@ -597,15 +598,10 @@ def _merged_classes(class_id: int, members: Sequence[_Obs]) -> tuple[int, ...]:
 # --------------------------------------------------------------------------- #
 
 
-def _verify_threshold(stage, *, cross: bool) -> float:
-    if cross:
-        return min(stage.iou_threshold, stage.covis_iou_threshold) * _VERIFY_COVIS_RATIO
-    return min(stage.same_slice_iou_threshold, stage.covis_iou_threshold) * _VERIFY_COVIS_RATIO
-
-
-def _verifies(member: _Obs, box: Box, members: Sequence[_Obs], stage, *, cross: bool) -> bool:
+def _verifies(member: _Obs, box: Box, members: Sequence[_Obs], *, cross: bool) -> bool:
     clipped = _clip(box, member.window)
-    if clipped is not None and box_iou(member.box, clipped) >= _verify_threshold(stage, cross=cross):
+    threshold = _CROSS_VERIFY_IOU if cross else _INTRA_VERIFY_IOU
+    if clipped is not None and box_iou(member.box, clipped) >= threshold:
         return True
     if clipped is not None:
         for other in members:
@@ -673,7 +669,7 @@ def _cluster(obs: list[_Obs], stage, *, cross: bool, exhaustive: bool) -> list[l
             continue
         union = left + right
         box = _resolve_box(union, stage, cross=cross)
-        if not all(_verifies(m, box, union, stage, cross=cross) for m in union):
+        if not all(_verifies(m, box, union, cross=cross) for m in union):
             continue
         keep, drop = (ri, rj) if ri < rj else (rj, ri)
         root[drop] = keep

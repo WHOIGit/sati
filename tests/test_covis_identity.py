@@ -73,6 +73,8 @@ def assert_inert(tmp_path, base_overrides, changes):
 @pytest.mark.parametrize(
     "parents,changes",
     [
+        (["recombination.intra_level.class_agnostic=false"], ["recombination.intra_level.class_voting_mode=max_score"]),
+        (["recombination.cross_level.class_agnostic=false"], ["recombination.cross_level.class_voting_mode=max_score"]),
         # disabled parents
         (["recombination.cross_level.enable_merge=false"], ["recombination.cross_level.iou_threshold=0.9", "recombination.cross_level.covis_iou_threshold=0.9", "recombination.cross_level.cut_tolerance_px=20", "recombination.cross_level.enable_unresolved_cut_removal=false"]),
         (["recombination.intra_level.enable_merge=false"], ["recombination.intra_level.same_slice_iou_threshold=0.9", "recombination.intra_level.covis_iou_threshold=0.8", "recombination.intra_level.edge_fusion_mode=best_single"]),
@@ -131,7 +133,7 @@ def test_both_bypasses_still_identify_algorithm_scope_and_cutoff(tmp_path):
     assert level == {
         "version": RECOMBINATION_HASH_VERSION,
         "strategy": "covis_fusion",
-        "strategy_version": 2,
+        "strategy_version": 3,
         "scope": "level_merge",
         "params": {
             "prediction": {"confidence_threshold": 0.05},

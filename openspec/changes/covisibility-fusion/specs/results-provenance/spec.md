@@ -44,25 +44,17 @@ The pure command-scoped config hash SHALL cover active behavioral fields. Exclud
 ### Requirement: Current config identity
 Config identity SHALL use the bare config namespace, omit PortablePath fields including local weight URIs, include library weight asset names, and use the same effective fusion projection as the merge hash sources and hash inspection. Resolved configuration SHALL retain inactive fields. Initialization checkpoint bytes SHALL be recorded separately in Wave 2 init_checkpoint_hash.
 
-#### Scenario: Inactive descendant
-- **WHEN** cut bridging is disabled and only the diagonal switch or its axis threshold changes
-- **THEN** both recombination digests, their sources and the infer/eval config hash are identical while resolved configs expose the difference.
-
-#### Scenario: Shared threshold still in use
-- **WHEN** intra-level same-slice matching is disabled, overlap matching and transitive stitching remain enabled, and exclusivity still checks same-slice conflicts
-- **THEN** changing the same-slice threshold changes both merge hashes and infer/eval config identity.
+#### Scenario: Class-aware stage
+- **WHEN** a stage requires equal input classes and only its voting mode changes
+- **THEN** the merge hash sources and digests and infer/eval config hashes stay equal while resolved configs record the authored mode.
 
 #### Scenario: Strict tolerance with removal disabled
 - **WHEN** strict-cut removal is disabled on an enabled cross-level stage
 - **THEN** changing its strict tolerance leaves the complete recombination result and the final-merge and infer/eval config identities equal.
 
-#### Scenario: Only direct pairs can merge
-- **WHEN** a stage disables transitive stitching
-- **THEN** toggling exclusivity has no effect on the stage's projection or dependent hashes.
-
-#### Scenario: Idle fusion parameter
-- **WHEN** cross-level resolution weighting is disabled and only its geometry exponent changes
-- **THEN** the exponent is absent from effective hash sources; re-enabling the weighting makes it effective when geometry fusion uses it.
+#### Scenario: Stage bypass
+- **WHEN** a stage is bypassed
+- **THEN** its effective settings consist solely of `enable_merge=false`.
 
 #### Scenario: Checkout relocation
 - **WHEN** equivalent behavior resolves under two roots
@@ -101,7 +93,7 @@ Per-slice backend NMS IoU and class policy SHALL be recorded in resolved configs
 ## ADDED Requirements
 
 ### Requirement: Covisibility fusion identity
-Merge rows SHALL identify `covis_fusion` in `merge_strategy_name`; both scoped hash sources SHALL carry the algorithm name and strategy version 2, including when stages pass observations through.
+Merge rows SHALL identify `covis_fusion` in `merge_strategy_name`; both scoped hash sources SHALL carry the algorithm name and strategy version 3, including when stages pass observations through.
 
 #### Scenario: No clustering enabled
 - **WHEN** both stages are bypassed

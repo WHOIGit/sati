@@ -149,8 +149,8 @@ The entire v1 option set — anything not listed has no schema field:
 | `model.imgsz` | int, optional (defaults to `slicing.nominal_slice_size`) | model input size |
 | `training.*` | epochs, batch, lr, device | passed through to backend |
 | `training.yolo_augment.*` | YOLO train augment kwargs, **off by default** | schema defaults deactivate every knob; compose `augmentation/ultralytics` for stock behavior; per-knob `null` defers that one knob to Ultralytics |
-| `recombination.intra_level.*` | strict stage block, all `enable_*` `true` | Stage 1 `covis_fusion` (§6.2): 12 switches, thresholds, seam tolerance, resolution modes |
-| `recombination.cross_level.*` | strict stage block, all `enable_*` `true` | Stage 2 `covis_fusion` (§6.2): 15 switches, thresholds, tolerances, weighting, modes |
+| `recombination.intra_level.*` | strict stage block, all `enable_*` `true` | Stage 1 `covis_fusion` (§6.2): stage bypass, matching thresholds and resolution modes |
+| `recombination.cross_level.*` | strict stage block, all `enable_*` `true` | Stage 2 `covis_fusion` (§6.2): stage bypass, matching, resolution and strict-cut removal |
 | `prediction.confidence_threshold` | float, `0.05` | inclusive input cutoff: backend `conf`, raw inputs to Stage 1, raw overlays; **hashed** for infer/eval and both merge scopes |
 | `prediction.iou` | float, `0.7` | per-slice NMS IoU inside the backend; **unhashed** (§4.7) |
 | `prediction.agnostic_nms` | bool, `false` | per-slice class-agnostic NMS; **unhashed** (§4.7) |
@@ -317,7 +317,7 @@ includes.
 | `model_config_hash` | buildable architecture/input/output shape; no initialization weights |
 | `checkpoint_hash` | canonical `.pt` bytes after embedding the inference contract |
 | `model_hash` | versioned exported model content (file or directory tree) |
-| `recombination_hash` | source version `7`: algorithm `covis_fusion`, strategy version `2`, row scope, `prediction.confidence_threshold`, and the **effective** stage settings (§6.2): `intra_level` on `level_merge`; `intra_level` **+** `cross_level` on `final_merge`. Both scopes' sources are stored in the `_metadata.json` sidecar so a row's value is independently verifiable. |
+| `recombination_hash` | source version `7`: algorithm `covis_fusion`, strategy version `3`, row scope, `prediction.confidence_threshold`, and the **effective** stage settings (§6.2): `intra_level` on `level_merge`; `intra_level` **+** `cross_level` on `final_merge`. Both scopes' sources are stored in the `_metadata.json` sidecar so a row's value is independently verifiable. |
 
 **`rendering` is also outside this family, for the opposite reason.** It contributes to no
 hash because it *cannot* change a detection, a metric, or a result row — rendering is
@@ -342,7 +342,7 @@ compatibility identities exclude it.
 verbatim `recombination` block with the same configuration-only projection that feeds
 `recombination_hash` and hash inspection: a bypassed stage is `{"enable_merge": false}`;
 reachable switches carry their state; settings with no enabled consumer are omitted. An
-inert descendant (say, a diagonal threshold under disabled cut bridging) therefore moves no
+inert descendant (say, the voting mode in a class-aware stage) therefore moves no
 digest, while `config/resolved.yaml` still records every authored value for replay and
 comparison. `config_hash` stays versionless and bare-namespaced.
 
@@ -503,7 +503,7 @@ inverse), clip to the slice, then:
 
 Both exclusions are recorded per row in `slice_annotations.parquet` (§4.4), never silently.
 
-### 6.2 Recombination — two-stage covisibility fusion (`covis_fusion` v2)
+### 6.2 Recombination — two-stage covisibility fusion (`covis_fusion` v3)
 
 `sati.recombination` implements one versioned algorithm. Its name is provenance
 (`merge_strategy_name`, `recombination_hash`), not a selector. Each stage reads only its own
@@ -531,24 +531,24 @@ uses **its own** tolerances at each observation's native level.
 **Matching.** Every rule requires positive box intersection and uses inclusive thresholds;
 `class_agnostic: false` admits edges only between equal (resolved) classes.
 
-- Stage 1 same-slice pairs: plain IoU ≥ `same_slice_iou_threshold` (0.70).
+- Stage 1 same-slice pairs: plain IoU ≥ `same_slice_iou_threshold` (0.60).
 - Stage 1 different slices and Stage 2 pairs involving a seam-cut member (**cut bridging**):
   clip both boxes to the shared viewport; both clipped widths and heights must reach
   `min_covis_dim_px` (3; across levels the finer observation's converted minimum per axis);
-  clipped IoU ≥ `covis_iou_threshold` (0.50 intra, 0.45 cross).
+  clipped IoU ≥ `covis_iou_threshold` (0.50 intra, 0.35 cross).
 - Stage 2 whole pairs from different levels: full-res IoU ≥ `iou_threshold` (0.45). Pairs
   within one level never match in Stage 2.
 - **Boundary extension.** When one box extends beyond the other's window side by more than
   the larger of their adaptive tolerances, the local box must end within its own tolerance
-  of that border (verified extension). The optional veto rejects a pair missing that
+  of that border (verified extension). The veto rejects a pair missing that
   endpoint, in either direction.
-- **Sliver rescue** needs verified extension on its seam even without the veto: clipped
+- **Sliver rescue** needs verified extension on its seam: clipped
   IoS ≥ `sliver_ios_threshold` (0.80) and perpendicular 1D IoU ≥ `perp_axis_1d_iou` (0.60);
   on a two-axis cut, min axis IoU ≥ `corner_min_1d_iou` (0.45).
 - **Diagonal absorption** (Stage 2 cut-bridge alternative): a coarser whole member with
   verified extension beyond a finer cut member's border; compare the fine box with the
   coarse box clipped to the fine viewport: IoS ≥ `diagonal_ios_threshold` (0.85), cut-axis
-  1D IoU ≥ `cut_axis_1d_iou` (0.70) and, with `require_outer_perp_edge`, one perpendicular
+  1D IoU ≥ `cut_axis_1d_iou` (0.70) and one perpendicular
   outer edge of the original coarse box aligned within the fine member's seam tolerance.
 
 Edge score is the maximum over passing rules (plain/clipped IoU; sliver: mean of clipped
@@ -560,52 +560,28 @@ pairs, overlapping slice windows prefiltered to the shared strip, full-res boxes
 levels) — an exact optimization with an exhaustive test oracle; dense overlap can still be
 quadratic.
 
-**Constrained stitching.** Edges are accepted in order into clusters. Without
-`enable_transitive_stitching` only disjoint direct pairs merge. Exclusivity rejects a union
+**Constrained stitching.** Edges are accepted in order into clusters. Exclusivity rejects a union
 holding two same-slice boxes below the same-slice threshold (Stage 1) or two whole
 detections from one level (Stage 2). Verification resolves the proposed geometry, clips it
-to each member's viewport and requires IoU ≥ `verify_covis_iou` (0.40 intra, 0.35 cross);
+to each member's viewport and requires a fixed IoU ≥ 0.40 intra-level or ≥ 0.30 cross-level;
 a sliver needs a contributing view that verifies its seam and a proposed box extending beyond
 it by more than both tolerances. The diagonal exception needs a qualifying coarser whole member.
 
 **Resolution (per stage, independent).**
 
-- Geometry: with whole preference and any seam-whole member, only those members are
-  eligible (`finest_whole_level_only` further keeps the finest such level). Without edge
-  fusion copy the highest-scoring eligible box. With it, fuse each side from members uncut on
-  that side (outermost extent when none), by `edge_fusion_mode` (`weighted_mean`,
-  `weighted_median`, `best_single`); weight `max(0.0001, score)`, times
-  `realized_axis_scale ** resolution_weight_power` (default 2) across levels when resolution
-  weighting is on. Intra `cut_only_perp_mode: envelope` takes the outer extent on the axis
-  perpendicular to a cut shared by every member of a cut-only cluster. A degenerate fused
-  axis falls back to the envelope.
-- Class: `class_voting_mode` `whole_weighted` (whole members if any, else all),
-  `all_weighted`, or `max_score`; weighted modes sum one score per member by class (lowest
-  class ID on ties). Stage 2 counts each level detection once, weighted by its geometric-mean
-  realized scale `** class_resolution_power` (default 0). Disabled voting picks the
-  highest-score member's class.
-- Score: `max_whole_preferred` (default), `max`, or `consensus_boost`
-  `min(1, m + 0.02 × (n − 1) × (1 − m))`; disabled aggregation takes the maximum input score.
+- Prefer seam-whole members for geometry whenever available. Resolve each side using members uncut on that side, falling back to its outer extent. For intra-level cut-only clusters with a common cut axis, `cut_only_perp_mode=envelope` takes the perpendicular outer extent. Use `fuse_uncut` for ordinary per-side fusion. A degenerate fused axis falls back to the envelope.
+- Geometry uses a weighted mean by default. The weighted median picks the first sorted coordinate to reach half the total weight. Single-coordinate selection picks the greatest weight, breaking ties by member ID. Weight by score (floor 0.0001). Cross-level geometry multiplies this weight by `(finest_scale / member_scale) ** resolution_weight_power` (default power 0.5). Each scale is full-resolution pixels per level pixel on the current axis.
+- Class voting defaults to score-weighted votes from whole members when available. Other modes use all members or the highest-scoring member. Tied vote totals resolve to the lowest class ID. Each level detection votes once. Keep every contributing class in provenance.
+- Score defaults to the highest whole-member score when available. Mode `max` takes the highest score over all members.
 - `merged_class_ids`: the resolved class first, then every other contributing slice class
   ascending — for voting, fallback selection and bypasses alike.
 - With final removal enabled, Stage 2 checks unresolved sides against contributor viewports.
   A frame edge or a viewport extending past the side by more than its strict tolerance clears
   that side. Stage 2 counts discarded detections in `cut_removed`.
 
-**Switches.** Every stage exposes `enable_merge`, `enable_boundary_extension_check`,
-`enable_sliver_rescue`, `enable_transitive_stitching`, `enable_exclusivity_check`,
-`enable_cluster_verification`, `enable_edge_fusion`, `enable_whole_geometry_preference`,
-`enable_class_voting` and `enable_score_aggregation`; Stage 1 adds
-`enable_same_slice_matching` and `enable_overlap_matching`; Stage 2 adds
-`enable_whole_box_matching`, `enable_cut_bridging`, `enable_diagonal_cut_absorption`,
-`enable_resolution_weighting` and `enable_unresolved_cut_removal`. All default `true`. A
-disabled parent makes its descendants inert even when their authored switches stay `true`.
+**Controls.** Use `enable_merge=false` to bypass a stage. A same-slice IoU threshold of 1 admits only identical boxes. Set geometry mode to `best_single` for single-coordinate selection per edge, class mode to `max_score` for single-member voting, or cross-level resolution power to zero for score-only geometry weights. Set `cross_level.enable_unresolved_cut_removal=false` to keep strictly cut finals. Seam guards, exclusivity and cluster verification apply to every eligible union.
 
-**Validation.** Fractions and IoU/IoS thresholds lie in [0, 1]; pixel distances and powers
-are nonnegative; `min_covis_dim_px > 0`; `seam_tolerance.min_px ≤ max_px`. Cross-field
-relations apply only when their consumers are active (strict ≤ seam minimum, verification ≤
-its match thresholds, corner ≤ perpendicular threshold). Retired flat keys (`method`,
-`max_merge_growth`, …) are rejected by strict validation.
+**Validation.** Matching thresholds lie in [0, 1]. Pixel distances and resolution power are nonnegative. Active strict-cut tolerance must be at most the internal minimum seam tolerance of 14 native pixels.
 
 **Effective settings.** `sati.config_schemas.recombination.effective_stage_settings` is the
 single configuration-only projection of what can influence a stage, shared by validation,

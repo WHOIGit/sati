@@ -6,7 +6,7 @@ Detections of the same object can have very different boxes when adjacent tiles 
 
 ## What changes
 
-- **Breaking configuration and CLI change.** Replace SATI's NMS and greedy NMM post-processing with a single versioned algorithm, `covis_fusion`. Remove the method selector, legacy options and strategy groups. Expose two independent strict blocks, `recombination.intra_level` and `recombination.cross_level`. Each matching, verification and resolution step can be ablated.
+- **Breaking configuration and CLI change.** Replace SATI's NMS and greedy NMM post-processing with a single versioned algorithm, `covis_fusion`. Remove the method selector, legacy options and strategy groups. Expose two independent strict blocks, `recombination.intra_level` and `recombination.cross_level`. Each stage supports bypass and stage-local matching thresholds and resolution modes.
 - **Detector boundary.** Keep Ultralytics per-slice suppression under `prediction.iou` and `prediction.agnostic_nms`. Move the input confidence cutoff to `prediction.confidence_threshold`. Backend training and validation remain separately owned.
 - **Breaking identity change.** Hash effective parameters according to their stage and enabled consumers. Preserve the complete resolved config for replay and comparison. Merge rows identify the algorithm and its version through existing provenance fields.
 - Update packaged defaults, supported authored experiment configs, inspect/render paths, tests and the ichthyolith standard at implementation. Retire experiments whose sole purpose was comparing removed strategies. Prior configs, hashes and output artifacts require no compatibility layer.

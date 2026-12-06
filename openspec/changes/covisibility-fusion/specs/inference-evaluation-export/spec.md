@@ -41,9 +41,9 @@ slicing runs at runtime without re-preparation.
   the eval root or augmented training run
 
 #### Scenario: Augmenting a training run with multiple evaluations
-- **WHEN** `sati eval <run_dir> --name no_bridge recombination.cross_level.enable_cut_bridging=false`
+- **WHEN** `sati eval <run_dir> --name no_res_weight recombination.cross_level.resolution_weight_power=0`
   runs
-- **THEN** outputs land in `<run_dir>/eval/no_bridge/` without touching training
+- **THEN** outputs land in `<run_dir>/eval/no_res_weight/` without touching training
   artifacts or prior eval leaves
 
 #### Scenario: Re-sliced evaluation without re-preparation

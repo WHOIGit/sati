@@ -1,4 +1,4 @@
-# covis_fusion v2 (the only recombination algorithm; its name is provenance).
+# covis_fusion v3 (the only recombination algorithm; its name is provenance).
 # Each stage reads only its own block. The input confidence cutoff lives at
 # prediction.confidence_threshold.
 #

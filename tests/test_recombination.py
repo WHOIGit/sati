@@ -22,6 +22,7 @@ from sati.recombination import (
     ALGORITHM_NAME,
     ALGORITHM_VERSION,
     SlicePrediction,
+    _cluster,
     _make_obs,
     _resolve_box,
     _resolve_class,
@@ -257,6 +258,17 @@ def test_coarse_whole_bridges_two_fine_cuts():
     assert final.source_levels == (0, 1) and final.source_slice_ids == (0, 1, 2)
     assert approx_box(final.bbox_fullres_xyxy, (300, 100, 700, 300), tol=1e-3)
     assert result.cut_removed == 0
+
+
+def test_zero_cut_matching_threshold_still_verifies_a_five_box_whole_chain():
+    # Adjacent boxes overlap sufficiently to match. The first and last are disjoint.
+    members = [
+        obs(i, (100 + 3 * i, 100, 110 + 3 * i, 110), level=i, score=1 - i / 100)
+        for i in range(5)
+    ]
+    stage = CrossLevelConfig(covis_iou_threshold=0, edge_fusion_mode="best_single")
+    groups = _cluster(members, stage, cross=True, exhaustive=False)
+    assert [[m.oid for m in group] for group in groups] == [[0, 1], [2, 3], [4]]
 
 
 def test_exclusivity_keeps_two_whole_detections_of_one_level_apart():
@@ -582,7 +594,7 @@ def test_score_aggregation_modes():
 
 
 def test_algorithm_identity_constants():
-    assert (ALGORITHM_NAME, ALGORITHM_VERSION) == ("covis_fusion", 2)
+    assert (ALGORITHM_NAME, ALGORITHM_VERSION) == ("covis_fusion", 3)
 
 
 def test_tile_boundary_cannot_supply_diagonal_outer_edge():
@@ -621,8 +633,7 @@ def test_large_resolution_weight_power_keeps_finest_eligible_box():
 
 @pytest.mark.parametrize("right,verified", [(534, False), (560, True)])
 def test_sliver_verification_requires_extension_at_both_scales(right, verified):
-    stage = CrossLevelConfig()
     # Non-diagonal narrow sliver (no outer perpendicular edge alignment; y=120..180 inside y=100..200).
     fine = obs(0, (490, 120, 512, 180), window=(0, 0, 512, 512))
     coarse = obs(1, (400, 100, right, 200), level=1, scale=(2, 2))
-    assert _verifies(fine, coarse.box, [fine, coarse], stage, cross=True) is verified
+    assert _verifies(fine, coarse.box, [fine, coarse], cross=True) is verified
