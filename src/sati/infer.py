@@ -217,7 +217,11 @@ def infer_frame(
             iou=cfg.prediction.iou,
             agnostic_nms=cfg.prediction.agnostic_nms,
         )
-        for spec, detections in zip(chunk, per_slice):
+        if len(per_slice) != len(chunk):
+            raise ValueError(
+                f"backend.predict returned {len(per_slice)} result(s) for a batch of {len(chunk)} slice(s)"
+            )
+        for spec, detections in zip(chunk, per_slice, strict=True):
             predictions.extend(
                 SlicePrediction(
                     slice_id=spec.slice_id,

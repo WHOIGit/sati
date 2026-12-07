@@ -300,3 +300,14 @@ def test_execute_infer_bypass_is_inspectable(tmp_path):
     assert summary["merge_strategies"] == ["covis_fusion"]
     assert summary["record_types"]["level_merge"] == summary["record_types"]["final_merge"]
     assert all(summary["hash_verification"].values())
+
+
+def test_infer_frame_rejects_backend_batch_cardinality_mismatch(tmp_path):
+    class ShortBackend(EchoBackend):
+        def predict(self, slices, **kwargs):
+            results = super().predict(slices, **kwargs)
+            return results[:-1]
+
+    cfg = _cfg(tmp_path, ["training.batch=4"])
+    with pytest.raises(ValueError, match="returned .* for a batch of"):
+        infer_frame("f1", np.zeros((200, 300, 3), np.uint8), cfg, ShortBackend())
