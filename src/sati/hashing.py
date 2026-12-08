@@ -118,7 +118,7 @@ def prepared_dataset_id(prepared_digest: str) -> str:
 ACTIVE_BLOCKS: dict[CommandName, tuple[str, ...]] = {
     "prepare": ("task", "runtime", "data", "slicing"),
     "convert": ("task", "runtime", "data"),
-    "train": ("task", "runtime", "data", "slicing", "model", "training"),
+    "train": ("task", "runtime", "data", "slicing", "model", "training", "checkpointing"),
     "eval": (
         "task",
         "runtime",
@@ -146,7 +146,7 @@ _ACTIVE_BLOCKS = ACTIVE_BLOCKS
 _EFFECTIVE_BLOCKS = frozenset({"recombination"})
 
 
-def config_hash_source(cfg: RootConfig, command: CommandName | None) -> dict[str, Any]:
+def config_hash_source(cfg: RootConfig, command: str | None) -> dict[str, Any]:
     """Bare, command-aware projection of the config's pure behavioral fields.
 
     Plain blocks go through Honbu's :func:`project_model`, which strips
@@ -155,7 +155,8 @@ def config_hash_source(cfg: RootConfig, command: CommandName | None) -> dict[str
     """
     if command is None:
         raise DeclarationError("config_hash is command-scoped; no command given")
-    include = ACTIVE_BLOCKS[command]
+    effective = "train" if command == "sweep" else command
+    include = ACTIVE_BLOCKS[effective]  # type: ignore[index]
     source = project_model(cfg, include=[p for p in include if p not in _EFFECTIVE_BLOCKS])
     if "recombination" in include:
         source["recombination"] = effective_recombination_settings(
@@ -216,7 +217,7 @@ def model_config_hash_full_source(model: ModelConfig) -> dict[str, Any]:
     return {
         "version": MODEL_CONFIG_HASH_VERSION,
         "model": {
-            "architecture": model.architecture.model_dump(mode="json"),
+            "architecture": model.ultralytics.architecture.model_dump(mode="json"),
             "input_shape": [model.imgsz, model.imgsz],
             "num_classes": model.num_classes,
         },
@@ -398,9 +399,9 @@ def _locate_init_checkpoint(ctx: Mapping[str, Any]) -> Path | None:
         candidate = Path(explicit)
         return candidate if candidate.is_file() else None
     cfg: RootConfig = ctx["config"]
-    if cfg.model.weights.source != "checkpoint" or cfg.model.weights.uri is None:
+    if cfg.model.ultralytics.weights.source != "checkpoint" or cfg.model.ultralytics.weights.uri is None:
         return None
-    candidate = Path(cfg.model.weights.uri)
+    candidate = Path(cfg.model.ultralytics.weights.uri)
     return candidate if candidate.is_file() else None
 
 

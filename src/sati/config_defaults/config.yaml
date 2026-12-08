@@ -8,6 +8,8 @@ defaults:
   - evaluation: default
   - rendering: default
   - training: default
+  - augmentation: default
+  - /sweep: null
   - _self_
 
 experiment:

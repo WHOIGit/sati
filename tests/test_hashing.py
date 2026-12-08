@@ -144,19 +144,19 @@ def test_pure_config_hash_omits_local_checkpoint_and_records_init_checkpoint_has
     second.write_bytes(b"two")
     a = _cfg(
         tmp_path,
-        ["model.weights.source=checkpoint", f"model.weights.uri={first}"],
+        ["model.ultralytics.weights.source=checkpoint", f"model.ultralytics.weights.uri={first}"],
         command="train",
     )
     b = _cfg(
         tmp_path,
-        ["model.weights.source=checkpoint", f"model.weights.uri={second}"],
+        ["model.ultralytics.weights.source=checkpoint", f"model.ultralytics.weights.uri={second}"],
         command="train",
     )
     # Local checkpoint path is PortablePath -> omitted from pure config_hash;
     # checkpoint bytes move to Wave 2 init_checkpoint_hash.
     assert model_config_hash(a.model) == model_config_hash(b.model)
     assert config_hash(a, "train") == config_hash(b, "train")
-    assert "uri" not in config_hash_source(a, "train")["model"]["weights"]
+    assert "uri" not in config_hash_source(a, "train")["model"]["ultralytics"]["weights"]
 
     # Wave 2 ByteHash("init_checkpoint_hash") distinguishes the two files' bytes.
     res_a = HASH_REGISTRY.compute(
@@ -177,10 +177,18 @@ def test_pure_config_hash_omits_local_checkpoint_and_records_init_checkpoint_has
     )
 
     # Library asset name stays in pure config_hash!
-    lib_n = _cfg(tmp_path, ["model.weights.source=library", "model.weights.uri=yolo26n.pt"], command="train")
-    lib_s = _cfg(tmp_path, ["model.weights.source=library", "model.weights.uri=yolo26s.pt"], command="train")
+    lib_n = _cfg(
+        tmp_path,
+        ["model.ultralytics.weights.source=library", "model.ultralytics.weights.uri=yolo26n.pt"],
+        command="train",
+    )
+    lib_s = _cfg(
+        tmp_path,
+        ["model.ultralytics.weights.source=library", "model.ultralytics.weights.uri=yolo26s.pt"],
+        command="train",
+    )
     assert config_hash(lib_n, "train") != config_hash(lib_s, "train")
-    assert config_hash_source(lib_n, "train")["model"]["weights"] == {
+    assert config_hash_source(lib_n, "train")["model"]["ultralytics"]["weights"] == {
         "source": "library",
         "library_name": "yolo26n.pt",
     }

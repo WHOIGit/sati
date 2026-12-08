@@ -25,7 +25,7 @@ from pydantic import BaseModel, ConfigDict
 
 from sati.hashing import sha256_of, canonical_json
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 1
 
 METADATA_SIDECAR_NAME = "_metadata.json"
 
@@ -102,6 +102,8 @@ VALIDATION_RESULTS_SCHEMA = pa.schema(
         pa.field("fullframe_id", pa.string(), nullable=False),
         pa.field("dataset_split", pa.string(), nullable=False),
         pa.field("run_id", pa.string(), nullable=False),
+        pa.field("sweep_id", pa.string()),
+        pa.field("sweep_hash", pa.string()),
         pa.field("schema_version", pa.int32(), nullable=False),
         # detection payload (slice_prediction / level_merge / final_merge)
         pa.field("level", pa.int32()),
@@ -194,6 +196,8 @@ class ManifestMetadata(BaseModel):
     schema_version: int
     class_mapping: dict[str, str]  # index-as-string → name; insertion order is meaning
     hashes: dict[str, HashWithSource]
+    sweep_id: str | None = None
+    sweep_hash: str | None = None
     column_descriptions: dict[str, str] = {}
 
 

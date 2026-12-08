@@ -257,12 +257,16 @@ def rows_for_frame(
     hashes: RunHashes,
     dataset_split: str,
     source_uri: str,
+    sweep_id: str | None = None,
+    sweep_hash: str | None = None,
 ) -> list[dict]:
     """``validation_results`` rows for one frame, ready for ``build_table``."""
     base = {
         "fullframe_id": inference.fullframe_id,
         "dataset_split": dataset_split,
         "run_id": cfg.runtime.run_id,
+        "sweep_id": sweep_id,
+        "sweep_hash": sweep_hash,
         "schema_version": SCHEMA_VERSION,
         "config_hash": hashes.config_hash,
         "model_config_hash": hashes.model_config_hash,
@@ -373,12 +377,18 @@ def execute_infer(
     backend: Backend | None = None,
     class_mapping: dict[int, str] | None = None,
     contract: "InferenceContract | None" = None,
+    sweep_id: str | None = None,
+    sweep_hash: str | None = None,
 ) -> Path:
     """Sliced inference over explicit ad-hoc imagery and checkpoint inputs."""
     backend = backend or UltralyticsBackend()
     backend.load(checkpoint)
     trained = trained_preprocessing_of(contract)
     divergence = warn_on_pyramid_divergence(cfg, contract)
+    eff_sweep_id = sweep_id if sweep_id is not None else (contract.sweep_id if contract else None)
+    eff_sweep_hash = (
+        sweep_hash if sweep_hash is not None else (contract.sweep_hash if contract else None)
+    )
     hashes = run_hashes_for(
         cfg,
         checkpoint=checkpoint,
@@ -401,6 +411,8 @@ def execute_infer(
                 hashes=hashes,
                 dataset_split="holdout",  # new imagery has no split; scored never
                 source_uri=str(image_path.resolve()),
+                sweep_id=eff_sweep_id,
+                sweep_hash=eff_sweep_hash,
             )
         )
         # After recombination, from in-memory state. Rendering feeds nothing
@@ -425,6 +437,8 @@ def execute_infer(
         checkpoint=checkpoint,
         directory=out.parent,
         trained_preprocessing=trained,
+        sweep_id=eff_sweep_id,
+        sweep_hash=eff_sweep_hash,
     )
     return out
 
@@ -438,6 +452,8 @@ def write_results_sidecar(
     command: CommandName = "infer",
     extra_hashes: dict[str, HashWithSource] | None = None,
     trained_preprocessing: HashWithSource | None = None,
+    sweep_id: str | None = None,
+    sweep_hash: str | None = None,
 ) -> Path:
     """§4.5 sidecar for a results table: class map + each hash paired with its
     verifiable source. Infer passes the checkpoint contract's class mapping
@@ -457,6 +473,8 @@ def write_results_sidecar(
         ManifestMetadata(
             schema_version=SCHEMA_VERSION,
             class_mapping={str(key): value for key, value in class_mapping.items()},
+            sweep_id=sweep_id,
+            sweep_hash=sweep_hash,
             hashes={
                 "config_hash": HashWithSource(
                     value=config_hash(cfg, command),

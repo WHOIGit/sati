@@ -11,6 +11,7 @@ from typing import Annotated, Any
 import typer
 from honbu import HashEntry, RefusalError
 from honbu.cli import (
+    confirm,
     emit_warnings,
     exit_on_refusal,
     resolve_positional_config,
@@ -27,11 +28,13 @@ from honbu.cli.presets import (
     ForkFromOpt,
     ResolvedOpt,
     ResumeOpt,
+    YesOpt,
     clobber_option,
 )
 from honbu.core.hashes import write_hash_entries
 from honbu.core.paths import sanitize_path_component
 from honbu.flow import (
+    CONFIG_DIRNAME,
     CommandSpec,
     Manifest,
     config_dir_for,
@@ -48,6 +51,7 @@ from honbu.materialize import (
     plan_materialization,
     render_plan,
 )
+from honbu.sweeps import CHILD_COORDINATE_NAME, is_sweep_dir, scan_sweep, write_commands
 from pydantic import ValidationError
 from rich.console import Console
 from rich.table import Table
@@ -61,7 +65,9 @@ from sati.config_loader import (
 )
 from sati.config_loader.conductor import _format_validation_error, _validate_probe, training_replay_mapping
 from sati.config_schemas import CommandName, SlicingConfig
+from sati.errors import SatiError
 from sati.hashing import PREPROCESSING_HASH_VERSION, prepared_dataset_id
+from sati.lock import open_training_run
 from sati.project import (
     CONVERT,
     EVAL,
@@ -361,7 +367,13 @@ def _resolve_augment_checkpoint(run_dir: Path, explicit_checkpoint: Path | None)
 
 
 def _resolve_config(*args: Any, **kwargs: Any) -> Any:
-    """Delegate to ``honbu.flow.resolve``, translating schema ``ValidationError`` to refusal."""
+    """Delegate to ``honbu.flow.resolve``, translating schema ``ValidationError`` to refusal.
+
+    Non-train commands (prepare/convert/eval/infer/export) ignore a declared
+    ``sweep`` directive block, matching ``inspect config``.
+    """
+    if "allow_sweep_block" not in kwargs and kwargs.get("command") is not TRAIN:
+        kwargs["allow_sweep_block"] = True
     try:
         return honbu_resolve(*args, **kwargs)
     except ValidationError as exc:
@@ -379,7 +391,10 @@ def _apply_contract_to_mapping(
     contract = apply_inference_contract(probe, checkpoint, pin_geometry=pin_geometry)
     updated = deepcopy(dict(mapping))
     model_section = updated.setdefault("model", {})
-    model_section["architecture"] = probe.model.architecture.model_dump(mode="json")
+    ultralytics_section = model_section.setdefault("ultralytics", {})
+    ultralytics_section["architecture"] = probe.model.ultralytics.architecture.model_dump(
+        mode="json"
+    )
     model_section["num_classes"] = probe.model.num_classes
     model_section["imgsz"] = probe.model.imgsz
     if pin_geometry:
@@ -680,6 +695,143 @@ def convert(
         console.print(f"converted: {converted}")
 
 
+PlanOpt = Annotated[
+    bool,
+    typer.Option(
+        "--plan",
+        help="Sweeps: print the plan (every check runs) and stop. Writes nothing.",
+    ),
+]
+InitOpt = Annotated[
+    bool,
+    typer.Option(
+        "--init",
+        help="Sweeps: validate products, stage child directories and commands.txt; run nothing.",
+    ),
+]
+
+
+def _confirm_sweep_work(session: Any, *, yes: bool) -> None:
+    from sati.sweeps import work_summary
+
+    question = f"{work_summary(session.work)}. Proceed?"
+    if not confirm(question, yes=yes):
+        raise SatiError("not confirmed; nothing was written")
+
+
+def _finish_sweep(sweep_dir: Path, *, init: bool, run_fits: bool) -> None:
+    """Run outstanding children (unless --init) and update commands.txt."""
+    from sati.sweeps import COMMANDS_ARGV_PREFIX, run_children
+
+    if init:
+        console.print(f"initialized; commands: {sweep_dir / 'commands.txt'}")
+        console.print(f"continue with: sati train --resolved {shlex.quote(str(sweep_dir))}")
+        return
+    failed = ()
+    busy = ()
+    if run_fits:
+        execution = run_children(sweep_dir)
+        result = execution.result
+        failed = result.failed
+        busy = execution.busy
+        console.print(
+            f"ran {len(result.ran) + len(result.failed)} child(ren): "
+            f"{len(result.ran)} ok, {len(result.failed)} failed"
+        )
+        for child in execution.busy:
+            console.print(
+                f"[yellow]skipped:[/yellow] #{child.index} {child.run_dir} is running "
+                "in another process"
+            )
+    status = scan_sweep(sweep_dir)
+    if run_fits:
+        write_commands(sweep_dir, status.current, argv_prefix=list(COMMANDS_ARGV_PREFIX))  # type: ignore[arg-type]
+    incomplete = [c for c in status.current if c.state != "completed"]
+    console.print(status.summary())
+    if failed:
+        for item in failed:
+            console.print(f"[red]failed:[/red] #{item.index} {item.child.run_dir}: {item.error}")
+        raise SatiError(f"{len(failed)} sweep child(ren) failed; re-run to resume them")
+    if busy:
+        raise SatiError(
+            f"{len(busy)} sweep child(ren) still running in another process; re-run "
+            "once they finish"
+        )
+    if incomplete and run_fits:
+        raise SatiError(f"{len(incomplete)} sweep child(ren) did not complete")
+
+
+def _run_sweep(
+    composed: Mapping[str, Any],
+    *,
+    source: Any,
+    file_path: Path | None,
+    overrides: Sequence[str],
+    extra_dirs: Sequence[Path],
+    argv_text: str,
+    parent: Mapping[str, Any] | None,
+    plan: bool,
+    init: bool,
+    yes: bool,
+) -> None:
+    from sati.sweeps import format_plan, plan_sweep_run, stage_sweep
+
+    session = plan_sweep_run(
+        composed,
+        source=source,
+        file_path=file_path,
+        overrides=overrides,
+        extra_dirs=extra_dirs,
+        argv_text=argv_text,
+        parent=parent,
+    )
+    assert session.preview is not None
+    emit_warnings(session.preview.warnings)
+    typer.echo(format_plan(session))
+    if plan:
+        console.print("plan only; nothing written")
+        return
+    if session.work.nothing_outstanding:
+        return
+    _confirm_sweep_work(session, yes=yes)
+    stage_sweep(session)
+    _finish_sweep(session.sweep_dir, init=init, run_fits=session.work.fits_outstanding)
+
+
+def _continue_sweep_dir(
+    ctx: typer.Context,
+    sweep_dir: Path,
+    *,
+    fork_from: Path | None,
+    config: Path | None,
+    clobber: bool,
+    plan: bool,
+    init: bool,
+    yes: bool,
+) -> None:
+    from sati.sweeps import format_plan, session_from_sweep_dir, stage_sweep
+
+    split = split_dash_rule(ctx.args)
+    if split.overrides or split.positionals or config is not None or fork_from is not None:
+        raise SatiError(
+            "--resolved <sweep_dir> continues a prepared sweep as it was prepared; "
+            "overrides and other config sources would not reach its children. "
+            "Re-run the original command with changes to grow or edit the sweep"
+        )
+    if clobber:
+        raise SatiError("--clobber is ambiguous for a sweep (which children?)")
+    session = session_from_sweep_dir(Path(sweep_dir).resolve())
+    typer.echo(format_plan(session))
+    if plan:
+        console.print("plan only; nothing written")
+        return
+    if session.work.nothing_outstanding:
+        return
+    _confirm_sweep_work(session, yes=yes)
+    stage_sweep(session)
+    _finish_sweep(session.sweep_dir, init=init, run_fits=session.work.fits_outstanding)
+
+
 @app.command(
     "train", context_settings=HYDRA_CONTEXT_SETTINGS, options_metavar="[OPTIONS] [CONFIG] [OVERRIDE]..."
 )
@@ -692,13 +844,29 @@ def train(
     config_dir: ConfigDirsOpt = None,
     clobber: ClobberOpt = False,
     resume: ResumeOpt = False,
+    plan: PlanOpt = False,
+    init: InitOpt = False,
+    yes: YesOpt = False,
 ) -> None:
-    """Train [CONFIG] with Hydra overrides, e.g. sati train baseline training.epochs=10."""
-    from sati.train import execute_train_run
-
+    """Train [CONFIG] with Hydra overrides — or run a config-driven training sweep."""
     with exit_on_refusal(prog="sati"):
+        if plan and init:
+            raise RefusalError("--plan and --init are mutually exclusive; choose one")
         if fork_artifact is not None and fork_from is None:
             raise RefusalError("--fork-artifact requires --fork-from <run_dir>")
+
+        if resolved is not None and is_sweep_dir(resolved):
+            _continue_sweep_dir(
+                ctx,
+                resolved,
+                fork_from=fork_from,
+                config=config,
+                clobber=clobber,
+                plan=plan,
+                init=init,
+                yes=yes,
+            )
+            return
 
         extra = tuple(config_dir or ())
         source, ref, overrides = _parse_config_command_args(
@@ -728,15 +896,31 @@ def train(
             )
             override_keys = _override_keys(overrides)
             source_overridden = any(
-                key in {"model", "model.weights", "model.weights.source"}
+                key
+                in {
+                    "model",
+                    "model.ultralytics",
+                    "model.ultralytics.weights",
+                    "model.ultralytics.weights.source",
+                }
                 for key in override_keys
             )
             uri_overridden = any(
-                key in {"model", "model.weights", "model.weights.uri"}
+                key
+                in {
+                    "model",
+                    "model.ultralytics",
+                    "model.ultralytics.weights",
+                    "model.ultralytics.weights.uri",
+                }
                 for key in override_keys
             )
             if not source_overridden:
-                weights_section = composed.setdefault("model", {}).setdefault("weights", {})
+                weights_section = (
+                    composed.setdefault("model", {})
+                    .setdefault("ultralytics", {})
+                    .setdefault("weights", {})
+                )
                 if not uri_overridden:
                     artifact_path = Path(parent["artifact"])
                     if not artifact_path.is_absolute():
@@ -746,6 +930,48 @@ def train(
                 elif weights_section.get("uri") is not None:
                     weights_section["source"] = "checkpoint"
 
+        argv_text = _format_cli_argv(
+            "train",
+            config=config,
+            resolved=resolved,
+            fork_from=fork_from,
+            fork_artifact=fork_artifact,
+            config_dirs=extra,
+            clobber=clobber,
+            resume=resume,
+            extra_args=ctx.args,
+        )
+
+        from sati.sweeps import disabled_sweep_warnings, is_active_sweep
+
+        if is_active_sweep(composed):
+            if clobber:
+                raise RefusalError(
+                    "--clobber is ambiguous for a sweep (which children?); re-running "
+                    "resumes or grows it, and a fresh repeat needs a new sweep.name"
+                )
+            _run_sweep(
+                composed,
+                source=loaded.source,
+                file_path=Path(ref) if loaded.source == "file" and ref is not None else None,
+                overrides=loaded.overrides,
+                extra_dirs=extra,
+                argv_text=argv_text,
+                parent=parent,
+                plan=plan,
+                init=init,
+                yes=yes,
+            )
+            return
+
+        if plan or init:
+            flag = "--plan" if plan else "--init"
+            raise RefusalError(
+                f"{flag} applies to sweeps, and this configuration has no active sweep "
+                "block (declare sweep.name=... and sweep.axes...=[...])"
+            )
+
+        disabled_warnings = disabled_sweep_warnings(composed)
         resolve_mapping, _, injected = pre_resolve_prepared_identity(
             training_replay_mapping(loaded, ref) if loaded.replay else composed,
             command=TRAIN,
@@ -758,28 +984,30 @@ def train(
             replay=loaded.replay or injected,
             overrides=loaded.overrides,
         )
-        argv_text = _format_cli_argv(
-            "train",
-            config=config,
-            resolved=resolved,
-            fork_from=fork_from,
-            fork_artifact=fork_artifact,
-            config_dirs=extra,
-            clobber=clobber,
-            resume=resume,
-            extra_args=ctx.args,
-        )
+        if res.target is not None and (
+            res.target / CONFIG_DIRNAME / CHILD_COORDINATE_NAME
+        ).is_file():
+            from sati.sweeps import validate_prepared_sweep_destinations
+
+            sweep_dir = next((p for p in res.target.resolve().parents if is_sweep_dir(p)), None)
+            if sweep_dir is not None:
+                status = scan_sweep(sweep_dir)
+                validate_prepared_sweep_destinations(
+                    sweep_dir, (child.run_dir for child in status.children), replay=res
+                )
+
+        from sati.train import execute_train_run
+
         try:
-            with open_run(
+            with open_training_run(
                 res,
                 composed=composed,
-                project=SATI_PROJECT,
                 argv_text=argv_text,
                 clobber=clobber,
                 resume=resume,
                 parent=parent,
             ) as run:
-                emit_warnings(run.warnings)
+                emit_warnings((*disabled_warnings, *run.warnings))
                 checkpoint, digest = execute_train_run(run)
         except RefusalError as exc:
             if resume and resolved is None and "nothing to resume" in str(exc):
@@ -905,10 +1133,17 @@ def eval_cmd(
                 argv_text=argv_text,
                 clobber=clobber,
             ) as run:
+                from sati.train import sweep_membership
+
                 emit_warnings(run.warnings)
                 _record_trained_preprocessing_hash(run, contract)
+                sweep_id, sweep_hash = sweep_membership(run_dir)
                 results, metrics = execute_eval(
-                    run.config, checkpoint=ckpt_path, contract=contract
+                    run.config,
+                    checkpoint=ckpt_path,
+                    contract=contract,
+                    sweep_id=sweep_id,
+                    sweep_hash=sweep_hash,
                 )
                 run.complete_hash("checkpoint_hash", inputs={"checkpoint": ckpt_path})
                 if run.config.data.prepared.uri is not None:
@@ -979,7 +1214,9 @@ def eval_cmd(
                 emit_warnings(run.warnings)
                 _record_trained_preprocessing_hash(run, contract)
                 results, metrics = execute_eval(
-                    run.config, checkpoint=ckpt_path, contract=contract
+                    run.config,
+                    checkpoint=ckpt_path,
+                    contract=contract,
                 )
                 run.complete_hash("checkpoint_hash", inputs={"checkpoint": ckpt_path})
                 if run.config.data.prepared.uri is not None:
@@ -1091,14 +1328,19 @@ def infer(
                 argv_text=argv_text,
                 clobber=clobber,
             ) as run:
+                from sati.train import sweep_membership
+
                 emit_warnings(run.warnings)
                 _record_trained_preprocessing_hash(run, contract)
+                sweep_id, sweep_hash = sweep_membership(run_dir)
                 results = execute_infer(
                     run.config,
                     checkpoint=ckpt_path,
                     input_path=input_path,
                     class_mapping=class_mapping,
                     contract=contract,
+                    sweep_id=sweep_id,
+                    sweep_hash=sweep_hash,
                 )
                 run.complete_hash("checkpoint_hash", inputs={"checkpoint": ckpt_path})
                 run.complete_hash("class_mapping_hash", inputs={"class_mapping": class_mapping})

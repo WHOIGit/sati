@@ -124,28 +124,28 @@ def test_structured_model_weight_invariants(tmp_path):
     checkpoint.write_bytes(b"init")
     cfg = _resolve(
         [
-            "model.weights.source=checkpoint",
-            f"model.weights.uri={checkpoint}",
+            "model.ultralytics.weights.source=checkpoint",
+            f"model.ultralytics.weights.uri={checkpoint}",
         ],
         base_dir=tmp_path,
     )
-    assert cfg.model.weights.uri == checkpoint.resolve()
-    assert cfg.model.weights.library_name is None
+    assert cfg.model.ultralytics.weights.uri == checkpoint.resolve()
+    assert cfg.model.ultralytics.weights.library_name is None
 
     lib_cfg = _resolve(base_dir=tmp_path)
-    assert lib_cfg.model.weights.source == "library"
-    assert lib_cfg.model.weights.uri == "yolo26n.pt"
-    assert isinstance(lib_cfg.model.weights.uri, str)
-    assert lib_cfg.model.weights.library_name == "yolo26n.pt"
+    assert lib_cfg.model.ultralytics.weights.source == "library"
+    assert lib_cfg.model.ultralytics.weights.uri == "yolo26n.pt"
+    assert isinstance(lib_cfg.model.ultralytics.weights.uri, str)
+    assert lib_cfg.model.ultralytics.weights.library_name == "yolo26n.pt"
 
     with pytest.raises(ValidationError, match="required"):
         _resolve(
-            ["model.weights.source=checkpoint", "model.weights.uri=null"],
+            ["model.ultralytics.weights.source=checkpoint", "model.ultralytics.weights.uri=null"],
             base_dir=tmp_path,
         )
     with pytest.raises(ValidationError, match="must be absent"):
         _resolve(
-            ["model.weights.source=none", "model.weights.uri=anything.pt"],
+            ["model.ultralytics.weights.source=none", "model.ultralytics.weights.uri=anything.pt"],
             base_dir=tmp_path,
         )
 

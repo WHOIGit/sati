@@ -42,6 +42,8 @@ class InferenceContract(BaseModel):
     schema_version: int
     sati_version: str
     source_run_id: str
+    sweep_id: str | None = None
+    sweep_hash: str | None = None
     config_hash: str
     model: dict[str, Any]
     slicing: dict[str, Any]
@@ -57,14 +59,18 @@ def build_inference_contract(
     *,
     class_mapping: dict[int, str],
     command: CommandName = "train",
+    sweep_id: str | None = None,
+    sweep_hash: str | None = None,
 ) -> InferenceContract:
     return InferenceContract(
-        schema_version=2,
+        schema_version=1,
         sati_version=__version__,
         source_run_id=cfg.runtime.run_id,
+        sweep_id=sweep_id,
+        sweep_hash=sweep_hash,
         config_hash=config_hash(cfg, command),
         model={
-            "architecture": cfg.model.architecture.model_dump(mode="json"),
+            "architecture": cfg.model.ultralytics.architecture.model_dump(mode="json"),
             "num_classes": cfg.model.num_classes,
             "imgsz": cfg.model.imgsz,
         },
@@ -157,7 +163,12 @@ def apply_inference_contract(
     (D7). Because the override is then inert, it warns rather than dropping it
     silently (D8).
     """
-    from sati.config_schemas import ModelArchitectureConfig, ModelConfig, SlicingConfig
+    from sati.config_schemas import (
+        ModelArchitectureConfig,
+        ModelConfig,
+        SlicingConfig,
+        UltralyticsModelConfig,
+    )
     from sati.hashing import config_hash as calculate_config_hash, config_id
 
     contract = extract_inference_contract(checkpoint)
@@ -171,7 +182,7 @@ def apply_inference_contract(
         contract.model["architecture"]
     )
     contract_model = ModelConfig(
-        architecture=contract_architecture,
+        ultralytics=UltralyticsModelConfig(architecture=contract_architecture),
         num_classes=int(contract.model["num_classes"]),
         imgsz=int(contract.model["imgsz"]),
     )
@@ -195,7 +206,7 @@ def apply_inference_contract(
         if resolved != pinned:
             raise PreprocessingOverrideRefused(name, resolved, pinned)
 
-    cfg.model.architecture = contract_architecture
+    cfg.model.ultralytics.architecture = contract_architecture
     cfg.model.num_classes = contract_model.num_classes
     cfg.model.imgsz = contract_model.imgsz
     if pin_geometry:
@@ -253,7 +264,7 @@ def write_checkpoint_metadata(
 ) -> Path:
     path = directory / CHECKPOINT_METADATA_NAME
     payload = {
-        "schema_version": 2,
+        "schema_version": 1,
         "contract": contract.model_dump(mode="json"),
         "checkpoints": {
             role: {"path": artifact.name, "checkpoint_hash": digest}

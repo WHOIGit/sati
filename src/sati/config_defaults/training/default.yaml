@@ -3,15 +3,3 @@ batch: 16
 lr: null
 device: null
 patience: null
-yolo_augment:
-  hsv_h: 0.0
-  hsv_s: 0.0
-  hsv_v: 0.0
-  translate: 0.0
-  scale: 0.0
-  flipud: 0.0
-  fliplr: 0.0
-  mosaic: 0.0
-  close_mosaic: 0
-  auto_augment: null
-  erasing: 0.0

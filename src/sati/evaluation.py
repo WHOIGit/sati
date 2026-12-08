@@ -16,8 +16,9 @@ from __future__ import annotations
 import contextlib
 import io as _io
 import json
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -40,6 +41,7 @@ from sati.io import IngestError, read_image
 from sati.manifests import (
     ANNOTATIONS_SCHEMA,
     FULLFRAMES_SCHEMA,
+    SLICES_SCHEMA,
     VALIDATION_RESULTS_SCHEMA,
     HashWithSource,
     build_table,
@@ -47,8 +49,9 @@ from sati.manifests import (
     read_metadata_sidecar,
     write_manifest,
 )
+from sati.recombination import SlicePrediction, recombine
 from sati.render import artifacts_enabled, render_frame
-from sati.tiling import box_iou
+from sati.tiling import FramePlan, box_iou, plan_frame
 
 EVAL_SPLIT = "validation"
 
@@ -215,12 +218,172 @@ def gt_recall_by_size(
     }
 
 
+def flatten_fullframe_metrics(metrics: Mapping[str, Any]) -> dict[str, float]:
+    """Flatten canonical full-frame evaluation metrics under the ``fullframe.*`` namespace."""
+    flat: dict[str, float] = {}
+    for key in ("mAP50_95", "mAP50", "mAP75", "n_frames", "n_final_merge"):
+        val = metrics.get(key)
+        if val is not None and not isinstance(val, bool):
+            flat[f"fullframe.{key}"] = float(val)
+    per_class = metrics.get("per_class_ap50_95")
+    if isinstance(per_class, Mapping):
+        for name, val in per_class.items():
+            if val is not None and not isinstance(val, bool):
+                flat[f"fullframe.per_class_ap50_95.{name}"] = float(val)
+    return flat
+
+
+class EpochFullframeEvaluator:
+    """Zero-I/O per-epoch full-frame evaluator reusing Ultralytics validation ``jdict``.
+
+    Preloads validation full-frame GT and slice plans once at training start.
+    On each validation epoch, converts ``validator.jdict`` slice detections back
+    into ``SlicePrediction``s, filters at ``cfg.prediction.confidence_threshold``,
+    runs SATI two-stage recombination, and scores full-frame COCO mAP in memory.
+    """
+
+    def __init__(
+        self,
+        *,
+        cfg: RootConfig,
+        class_mapping: dict[int, str],
+        gt_by_frame: dict[str, list[dict]],
+        plans_by_frame: dict[str, FramePlan],
+        slice_lookup: dict[str, tuple[str, int, int]],
+    ) -> None:
+        self.cfg = cfg
+        self.class_mapping = class_mapping
+        self.gt_by_frame = gt_by_frame
+        self.plans_by_frame = plans_by_frame
+        self.slice_lookup = slice_lookup
+
+    @classmethod
+    def from_prepared(
+        cls, prepared_root: Path, cfg: RootConfig
+    ) -> "EpochFullframeEvaluator | None":
+        manifests_dir = Path(prepared_root) / "manifests"
+        if not (manifests_dir / "fullframes.parquet").is_file():
+            return None
+        fullframes = read_manifest(manifests_dir / "fullframes.parquet", FULLFRAMES_SCHEMA)
+        annotations = read_manifest(manifests_dir / "annotations.parquet", ANNOTATIONS_SCHEMA)
+        slices = read_manifest(manifests_dir / "slices.parquet", SLICES_SCHEMA)
+        prepared_meta = read_metadata_sidecar(manifests_dir)
+        class_mapping = {int(k): v for k, v in prepared_meta.class_mapping.items()}
+
+        val_frames = [r for r in fullframes.to_pylist() if r["dataset_split"] == EVAL_SPLIT]
+        if not val_frames:
+            return None
+
+        gt_by_frame: dict[str, list[dict]] = {r["fullframe_id"]: [] for r in val_frames}
+        for ann in annotations.to_pylist():
+            if ann["fullframe_id"] in gt_by_frame:
+                gt_by_frame[ann["fullframe_id"]].append(
+                    {"class_id": ann["class_id"], "bbox_xyxy": ann["bbox_xyxy"]}
+                )
+
+        plans_by_frame = {
+            r["fullframe_id"]: plan_frame(
+                (int(r["fullres_wh"][0]), int(r["fullres_wh"][1])), cfg.slicing
+            )
+            for r in val_frames
+        }
+        slice_lookup: dict[str, tuple[str, int, int]] = {}
+        for row in slices.to_pylist():
+            if row["dataset_split"] != EVAL_SPLIT:
+                continue
+            entry = (row["fullframe_id"], int(row["level"]), int(row["slice_id"]))
+            name = Path(row["slice_uri"]).name
+            slice_lookup[name] = entry
+            slice_lookup[Path(name).stem] = entry
+        if not slice_lookup:
+            return None
+        return cls(
+            cfg=cfg,
+            class_mapping=class_mapping,
+            gt_by_frame=gt_by_frame,
+            plans_by_frame=plans_by_frame,
+            slice_lookup=slice_lookup,
+        )
+
+    def evaluate_jdict(
+        self,
+        jdict: Sequence[Mapping[str, Any]],
+        *,
+        class_map: Sequence[int] | None = None,
+    ) -> dict[str, float]:
+        threshold = self.cfg.prediction.confidence_threshold
+        cat_to_cls = (
+            {int(cid): idx for idx, cid in enumerate(class_map)}
+            if class_map is not None
+            else None
+        )
+        preds_by_frame: dict[str, list[SlicePrediction]] = {
+            fid: [] for fid in self.plans_by_frame
+        }
+        for det in jdict:
+            score = float(det["score"])
+            if score < threshold:
+                continue
+            raw_name = det.get("file_name")
+            key = Path(str(raw_name)).name if raw_name is not None else str(det.get("image_id"))
+            loc = self.slice_lookup.get(key) or self.slice_lookup.get(Path(key).stem)
+            if loc is None:
+                continue
+            fid, level, slice_id = loc
+            x, y, w, h = det["bbox"]
+            raw_cat = int(det["category_id"])
+            class_id = cat_to_cls.get(raw_cat, raw_cat - 1) if cat_to_cls is not None else raw_cat - 1
+            preds_by_frame[fid].append(
+                SlicePrediction(
+                    slice_id=slice_id,
+                    level=level,
+                    bbox_slice_xyxy=(float(x), float(y), float(x + w), float(y + h)),
+                    score=score,
+                    class_id=class_id,
+                )
+            )
+
+        dt_by_frame: dict[str, list[dict]] = {}
+        n_final_merge = 0
+        for fid, plan in self.plans_by_frame.items():
+            _, final_dets = recombine(
+                preds_by_frame[fid],
+                plan,
+                self.cfg.recombination,
+                confidence_threshold=threshold,
+            )
+            n_final_merge += len(final_dets)
+            dt_by_frame[fid] = [
+                {
+                    "bbox_xyxy": list(d.bbox_fullres_xyxy),
+                    "score": d.score,
+                    "class_id": d.class_id,
+                }
+                for d in final_dets
+            ]
+        scores = coco_map_scores(
+            self.gt_by_frame,
+            dt_by_frame,
+            self.class_mapping,
+            max_detections=self.cfg.evaluation.max_detections_per_frame,
+        )
+        return flatten_fullframe_metrics(
+            {**scores, "n_frames": len(self.plans_by_frame), "n_final_merge": n_final_merge}
+        )
+
+
 def execute_eval(
     cfg: RootConfig,
     *,
     checkpoint: Path,
     backend: Backend | None = None,
     contract: "InferenceContract | None" = None,
+    sweep_id: str | None = None,
+    sweep_hash: str | None = None,
+    results_dir: Path | None = None,
+    metrics_dir: Path | None = None,
+    metrics_filename: str = "metrics.json",
+    render_artifacts: bool | None = None,
 ) -> tuple[Path, dict]:
     """Infer over the prepared validation split + score."""
     root = cfg.data.prepared.uri
@@ -260,6 +423,10 @@ def execute_eval(
     backend.load(checkpoint)
     trained = trained_preprocessing_of(contract)
     divergence = warn_on_pyramid_divergence(cfg, contract)
+    eff_sweep_id = sweep_id if sweep_id is not None else (contract.sweep_id if contract else None)
+    eff_sweep_hash = (
+        sweep_hash if sweep_hash is not None else (contract.sweep_hash if contract else None)
+    )
     hashes = run_hashes_for(
         cfg,
         command="eval",
@@ -270,7 +437,7 @@ def execute_eval(
         trained_preprocessing_hash=trained.value if trained else None,
     )
 
-    render = artifacts_enabled(cfg, "eval")
+    render = artifacts_enabled(cfg, "eval") if render_artifacts is None else render_artifacts
     artifacts_dir = cfg.eval_outputs.artifacts.dir
 
     rows: list[dict] = []
@@ -286,6 +453,8 @@ def execute_eval(
                 hashes=hashes,
                 dataset_split=EVAL_SPLIT,
                 source_uri=frame["source_uri"],
+                sweep_id=eff_sweep_id,
+                sweep_hash=eff_sweep_hash,
             )
         )
         if render and artifacts_dir is not None:
@@ -302,17 +471,21 @@ def execute_eval(
             for d in inference.final_detections
         ]
 
-    if cfg.eval_outputs.results.dir is None or cfg.eval_outputs.metrics.dir is None:
+    out_results_dir = results_dir if results_dir is not None else cfg.eval_outputs.results.dir
+    out_metrics_dir = metrics_dir if metrics_dir is not None else cfg.eval_outputs.metrics.dir
+    if out_results_dir is None or out_metrics_dir is None:
         raise IngestError("eval output directories were not resolved")
-    results_path = cfg.eval_outputs.results.dir / "validation_results.parquet"
+    results_path = out_results_dir / "validation_results.parquet"
     write_manifest(build_table(VALIDATION_RESULTS_SCHEMA, rows), results_path)
     write_results_sidecar(
         cfg,
         class_mapping=prepared_meta.class_mapping,
         checkpoint=checkpoint,
-        directory=cfg.eval_outputs.results.dir,
+        directory=out_results_dir,
         command="eval",
         trained_preprocessing=trained,
+        sweep_id=eff_sweep_id,
+        sweep_hash=eff_sweep_hash,
         extra_hashes={
             "dataset_hash": HashWithSource(
                 value=prepared_meta.hashes["dataset_hash"].value,
@@ -338,8 +511,8 @@ def execute_eval(
         "n_frames": len(frames),
         "n_final_merge": len(final_rows),
     }
-    cfg.eval_outputs.metrics.dir.mkdir(parents=True, exist_ok=True)
-    (cfg.eval_outputs.metrics.dir / "metrics.json").write_text(
+    out_metrics_dir.mkdir(parents=True, exist_ok=True)
+    (out_metrics_dir / metrics_filename).write_text(
         json.dumps(metrics, indent=2, sort_keys=False)
     )
     return results_path, metrics

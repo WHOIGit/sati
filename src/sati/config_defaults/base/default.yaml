@@ -2,12 +2,21 @@
 task:
   type: object_detection
 
+model:
+  num_classes: null
+  imgsz: null
+
 runtime:
   seed: 0
   run_id: "{:coolname}"
 
 results:
   cache_slice_predictions: false
+
+checkpointing:
+  monitor: fullframe.mAP50_95
+  mode: max
+  resume_from_last: true
 
 output_root: ./runs
 prepared_cache_root: ./.cache/prepared_datasets
@@ -20,6 +29,7 @@ training_outputs:
   dir: null
   dir_template: "{experiment.name}/{:timestamp}_{runtime.run_id}"
   checkpoints: {enabled: true, dir: checkpoints}
+  results: {enabled: true, dir: results}
   metrics: {enabled: true, dir: metrics}
   figures: {enabled: true, dir: figures}
   backend: {enabled: true, dir: backend}

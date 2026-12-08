@@ -933,11 +933,11 @@ def test_model_presets_yolo26s_and_yolo26m_compose(tmp_path):
             for_inspection=True,
         )
         cfg = res.config
-        assert cfg.model.architecture.source == "ultralytics"
-        assert cfg.model.architecture.name == preset
-        assert cfg.model.weights.source == "library"
-        assert cfg.model.weights.uri == f"{preset}.pt"
-        assert cfg.model.weights.library_name == f"{preset}.pt"
+        assert cfg.model.ultralytics.architecture.source == "ultralytics"
+        assert cfg.model.ultralytics.architecture.name == preset
+        assert cfg.model.ultralytics.weights.source == "library"
+        assert cfg.model.ultralytics.weights.uri == f"{preset}.pt"
+        assert cfg.model.ultralytics.weights.library_name == f"{preset}.pt"
         hashes[preset] = (model_config_hash(cfg.model), config_hash(cfg, "train"))
 
     assert len({pair[0] for pair in hashes.values()}) == 3

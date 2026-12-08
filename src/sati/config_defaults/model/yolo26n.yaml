@@ -1,8 +1,7 @@
+# @package model.ultralytics
 architecture:
   source: ultralytics
   name: yolo26n
 weights:
   source: library
   uri: yolo26n.pt
-num_classes: null
-imgsz: null

@@ -276,7 +276,8 @@ def test_bypassed_stages_emit_lifted_rows_with_provenance(tmp_path):
 
 def test_results_parquet_column_layout_is_unchanged():
     assert VALIDATION_RESULTS_SCHEMA.names == [
-        "record_type", "fullframe_id", "dataset_split", "run_id", "schema_version",
+        "record_type", "fullframe_id", "dataset_split", "run_id", "sweep_id", "sweep_hash",
+        "schema_version",
         "level", "slice_id", "bbox_slice_xyxy", "bbox_level_xyxy", "bbox_fullres_xyxy",
         "score", "class_id", "source_slice_ids", "source_levels", "merged_class_ids",
         "merge_strategy_name", "recombination_hash", "source_uri", "fullres_wh",

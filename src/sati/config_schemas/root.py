@@ -31,6 +31,7 @@ from honbu import (
     unmarked_path_fields,
     validate_root_contract,
 )
+from honbu.sweeps import SweepBlock, SweepExecution, SweepOutputBlock
 from pydantic import Field, model_validator
 
 from sati.config_schemas.recombination import (
@@ -167,13 +168,13 @@ class ModelWeightsConfig(StrictModel):
     def _validate_and_normalize(self) -> "ModelWeightsConfig":
         if self.source == "checkpoint":
             if not self.uri:
-                raise ValueError("model.weights.uri is required when source=checkpoint")
+                raise ValueError("model.ultralytics.weights.uri is required when source=checkpoint")
             if not isinstance(self.uri, Path):
                 object.__setattr__(self, "uri", Path(self.uri))
             object.__setattr__(self, "library_name", None)
         elif self.source == "none":
             if self.uri is not None:
-                raise ValueError("model.weights.uri must be absent when source=none")
+                raise ValueError("model.ultralytics.weights.uri must be absent when source=none")
             object.__setattr__(self, "library_name", None)
         else:  # source == "library"
             if self.uri is not None:
@@ -185,9 +186,21 @@ class ModelWeightsConfig(StrictModel):
         return self
 
 
-class ModelConfig(StrictModel):
+class UltralyticsModelConfig(StrictModel):
+    """Ultralytics detector architecture and initialization weights.
+
+    Grouped separately from ``model.num_classes`` and ``model.imgsz`` so
+    ``model`` group presets (``yolo26n``, ``yolo26s``, ``yolo26m``) can be
+    swept via ``sweep.axes.model.ultralytics=[...]`` without shadowing
+    dataset-specific class counts or slice sizes.
+    """
+
     architecture: ModelArchitectureConfig
     weights: ModelWeightsConfig = Field(default_factory=ModelWeightsConfig)
+
+
+class ModelConfig(StrictModel):
+    ultralytics: UltralyticsModelConfig
     num_classes: int = Field(ge=1)
     imgsz: int | None = Field(default=None, ge=32)
 
@@ -261,6 +274,70 @@ class ResultsConfig(StrictModel):
     cache_slice_predictions: bool = False
 
 
+class CheckpointingConfig(StrictModel):
+    """Best-checkpoint selection and resume policy (harmonized with dojo).
+
+    ``monitor`` and ``mode`` determine which epoch's weights become canonical
+    ``best_checkpoint`` (default: maximize ``fullframe.mAP50_95``) and supply
+    the default objective for ``sati inspect sweep --compare``.
+    ``resume_from_last`` is an execution directive (excluded from
+    ``config_hash``): when true, ``--resume`` resumes from ``last.pt`` if
+    available.
+    """
+
+    monitor: str = Field(default="fullframe.mAP50_95", min_length=1)
+    mode: Literal["min", "max"] = "max"
+    resume_from_last: Annotated[bool, DIRECTIVE] = True
+
+
+class SatiSweepExecution(SweepExecution):
+    """Execution policy for SATI training sweeps (default ``continue``)."""
+
+    on_error: Literal["stop", "continue"] = "continue"
+
+
+class SweepMetricsOutputConfig(OutputLeaf):
+    enabled: bool = True
+    dir: PortablePath | None = Path("metrics")
+
+
+class SweepFiguresOutputConfig(OutputLeaf):
+    enabled: bool = True
+    dir: PortablePath | None = Path("figures")
+
+
+class SatiSweepOutputsConfig(SweepOutputBlock):
+    """Where a sweep lives (``<output_root>/<experiment.name>/sweeps/<name>``)
+    and reserved reporting leaves for future ``sati render sweep``."""
+
+    dir_template: Annotated[str | None, DIRECTIVE] = "{experiment.name}/sweeps/{sweep.name}"
+    metrics: SweepMetricsOutputConfig = Field(default_factory=SweepMetricsOutputConfig)
+    figures: SweepFiguresOutputConfig = Field(default_factory=SweepFiguresOutputConfig)
+
+
+class SatiSweepBlock(SweepBlock):
+    """Top-level ``sweep`` block: Honbu's sweep declaration plus name and outputs.
+
+    Marked ``DIRECTIVE`` on :class:`RootConfig` so sweep definitions never enter
+    child digests. Active sweeps require a ``name`` and default ``gate`` to
+    ``runtime.config_id``.
+    """
+
+    name: str | None = None
+    gate: str | None = "runtime.config_id"
+    execution: SatiSweepExecution = Field(default_factory=SatiSweepExecution)
+    outputs: SatiSweepOutputsConfig = Field(default_factory=SatiSweepOutputsConfig)
+
+    @model_validator(mode="after")
+    def validate_name_when_active(self) -> "SatiSweepBlock":
+        if self.is_active() and not self.name:
+            raise ValueError(
+                "an active sweep requires a name, which names its directory; "
+                "pass sweep.name=<name>"
+            )
+        return self
+
+
 class RenderKindsConfig(StrictModel):
     """Which pipeline-state overlays to emit (infer-render-artifacts D1/D2)."""
 
@@ -293,6 +370,7 @@ class TrainingOutputsConfig(OutputBlock):
         "{experiment.name}/{:timestamp}_{runtime.run_id}"
     )
     checkpoints: OutputLeaf = Field(default_factory=lambda: OutputLeaf(dir=Path("checkpoints")))
+    results: OutputLeaf = Field(default_factory=lambda: OutputLeaf(dir=Path("results")))
     metrics: OutputLeaf = Field(default_factory=lambda: OutputLeaf(dir=Path("metrics")))
     figures: OutputLeaf = Field(
         default_factory=lambda: OutputLeaf(enabled=True, dir=Path("figures"))
@@ -349,6 +427,7 @@ class RootConfig(StrictModel):
     prediction: PredictionConfig = Field(default_factory=PredictionConfig)
     evaluation: EvaluationConfig = Field(default_factory=EvaluationConfig)
     results: ResultsConfig = Field(default_factory=ResultsConfig)
+    checkpointing: CheckpointingConfig = Field(default_factory=CheckpointingConfig)
     rendering: Annotated[RenderingConfig, DIRECTIVE] = Field(default_factory=RenderingConfig)
     output_root: PortablePath = Path("./runs")
     prepared_cache_root: PortablePath = Path("./.cache/prepared_datasets")
@@ -357,6 +436,7 @@ class RootConfig(StrictModel):
     eval_outputs: EvalOutputsConfig = Field(default_factory=EvalOutputsConfig)
     infer_outputs: InferOutputsConfig = Field(default_factory=InferOutputsConfig)
     export_outputs: ExportOutputsConfig = Field(default_factory=ExportOutputsConfig)
+    sweep: Annotated[SatiSweepBlock, DIRECTIVE] = Field(default_factory=SatiSweepBlock)
 
     @model_validator(mode="after")
     def _default_model_imgsz(self) -> "RootConfig":
@@ -386,6 +466,7 @@ __all__ = [
     "RESOLVED_ONLY",
     "TEMPLATED",
     "AutoLevelPolicyConfig",
+    "CheckpointingConfig",
     "CommandName",
     "CrossLevelConfig",
     "DataConfig",
@@ -415,13 +496,19 @@ __all__ = [
     "RootConfig",
     "RuntimeConfig",
     "SatiRuntimeConfig",
+    "SatiSweepBlock",
+    "SatiSweepExecution",
+    "SatiSweepOutputsConfig",
     "SlicingConfig",
     "StartThenGeometricLevelPolicyConfig",
     "StrictModel",
+    "SweepFiguresOutputConfig",
+    "SweepMetricsOutputConfig",
     "TaskConfig",
     "TemplatedIdentity",
     "TrainingConfig",
     "TrainingOutputsConfig",
+    "UltralyticsModelConfig",
     "YoloAugmentConfig",
     "unmarked_path_fields",
     "validate_root_contract",

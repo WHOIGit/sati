@@ -13,6 +13,7 @@ from typing import Annotated, Any, Literal
 import typer
 import yaml
 from honbu.cli import (
+    emit_warnings,
     exit_on_refusal,
     resolve_positional_config,
     select_config_source,
@@ -561,6 +562,8 @@ def summarize_results(path: Path) -> dict[str, Any]:
         "n_rows": len(rows),
         "record_types": by_type,
         "run_ids": run_ids,
+        "sweep_id": metadata.sweep_id,
+        "sweep_hash": metadata.sweep_hash,
         "merge_strategies": merge_strategies,
         "class_collapsed_merges": class_collapses,
         "hashes_present": hashes_present,
@@ -759,6 +762,30 @@ def inspect_config(
             if inferred is not None:
                 selected_command = inferred
 
+        if resolved is not None and selected_command == "train":
+            from honbu.sweeps import is_sweep_dir
+
+            if is_sweep_dir(resolved):
+                if split.overrides or split.positionals or config is not None:
+                    raise RefusalError(
+                        "--resolved <sweep_dir> inspects a prepared sweep as prepared; "
+                        "overrides and other config sources are not accepted"
+                    )
+                from sati.sweeps import format_plan, plan_payload, session_from_sweep_dir
+
+                session = session_from_sweep_dir(Path(resolved).resolve())
+                if fmt == "json":
+                    typer.echo(
+                        json.dumps(
+                            {"valid": True, "command": selected_command, "sweep": plan_payload(session)},
+                            indent=2,
+                            default=str,
+                        )
+                    )
+                else:
+                    typer.echo(format_plan(session))
+                return
+
         cmd_spec = COMMAND_REGISTRY.get(selected_command)
         source, ref = _inspect_source(split.positionals, config, resolved, config_dir, cmd_spec)
         loaded = load_config(
@@ -769,6 +796,35 @@ def inspect_config(
             project=SATI_PROJECT,
             command=cmd_spec,
         )
+        if selected_command == "train":
+            from sati.sweeps import (
+                format_plan,
+                is_active_sweep,
+                plan_payload,
+                plan_sweep_run,
+            )
+
+            if is_active_sweep(loaded.composed):
+                session = plan_sweep_run(
+                    loaded.composed,
+                    source=loaded.source,
+                    file_path=Path(ref) if loaded.source == "file" and ref is not None else None,
+                    overrides=loaded.overrides,
+                    extra_dirs=config_dir or (),
+                )
+                if fmt == "json":
+                    typer.echo(
+                        json.dumps(
+                            {"valid": True, "command": selected_command, "sweep": plan_payload(session)},
+                            indent=2,
+                            default=str,
+                        )
+                    )
+                else:
+                    assert session.preview is not None
+                    emit_warnings(session.preview.warnings)
+                    typer.echo(format_plan(session))
+                return
         try:
             res = honbu_resolve(
                 training_replay_mapping(loaded, ref) if selected_command == "train" else loaded.composed,
@@ -776,6 +832,7 @@ def inspect_config(
                 project=SATI_PROJECT,
                 replay=loaded.replay,
                 overrides=loaded.overrides,
+                allow_sweep_block=selected_command != "train",
             )
         except TemplateError as exc:
             if not _is_deferred_prepare_template_error(selected_command, loaded.composed, exc):
@@ -793,6 +850,7 @@ def inspect_config(
                 project=SATI_PROJECT,
                 replay=loaded.replay,
                 overrides=loaded.overrides,
+                allow_sweep_block=selected_command != "train",
             )
         _emit(summarize_config(res), fmt, "inspect config")
 
@@ -966,3 +1024,203 @@ def inspect_checkpoint(path: Path, fmt: OutputFormat = "text") -> None:
     """Inspect a .pt checkpoint, training run directory, or export directory without torch."""
     with _refusal_context(fmt):
         _emit(summarize_checkpoint(path), fmt, "inspect checkpoint")
+
+
+_FULLFRAME_COMPATIBILITY_GATES: tuple[str, ...] = (
+    "dataset_hash",
+    "target_schema_hash",
+    "class_mapping_hash",
+)
+
+
+def _sweep_default_objective(sweep_dir: Path) -> tuple[str, Literal["maximize", "minimize"]]:
+    resolved_path = sweep_dir / "config" / "resolved.yaml"
+    if resolved_path.is_file():
+        loaded = yaml.safe_load(resolved_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            ckpt = loaded.get("checkpointing")
+            if isinstance(ckpt, dict):
+                monitor = ckpt.get("monitor") or "fullframe.mAP50_95"
+                mode = ckpt.get("mode")
+                direction: Literal["maximize", "minimize"] = (
+                    "minimize" if mode == "min" else "maximize"
+                )
+                return str(monitor), direction
+    return "fullframe.mAP50_95", "maximize"
+
+
+def _sweep_child_rows(
+    sweep_dir: Path, status: Any, metric: str | None
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for child in status.children:
+        best = child.best or {}
+        metrics = best.get("metrics") or {}
+        try:
+            run_dir = child.run_dir.relative_to(sweep_dir).as_posix()
+        except ValueError:
+            run_dir = str(child.run_dir)
+        rows.append(
+            {
+                "index": child.index,
+                "config_id": child.gate_value,
+                "values": dict(child.values),
+                "state": child.state,
+                "in_definition": child.in_definition,
+                "run_dir": run_dir,
+                "best_epoch": best.get("epoch"),
+                "best_metric": metrics.get(metric) if metric else None,
+            }
+        )
+    return rows
+
+
+@inspect_app.command("sweep")
+def inspect_sweep(
+    sweep_dir: Annotated[Path, typer.Argument(help="A prepared sweep directory.")],
+    compare: Annotated[
+        bool, typer.Option("--compare", help="Rank children by the objective.")
+    ] = False,
+    objective: Annotated[
+        str | None,
+        typer.Option(
+            "--objective",
+            help="Metric to rank by (default: checkpointing.monitor, i.e. fullframe.mAP50_95).",
+        ),
+    ] = None,
+    direction: Annotated[
+        Literal["maximize", "minimize"] | None,
+        typer.Option("--direction", help="Ranking direction (default: from checkpointing.mode)."),
+    ] = None,
+    fmt: OutputFormat = "text",
+) -> None:
+    """Report a sweep's children, states, and scores. Strictly read-only."""
+    from honbu.compare import Objective, compare_sweep
+    from honbu.sweeps import is_sweep_dir, scan_sweep
+
+    with _refusal_context(fmt):
+        sweep_dir = sweep_dir.resolve()
+        if not is_sweep_dir(sweep_dir):
+            raise SatiError(f"not a sweep directory (no config/index.json): {sweep_dir}")
+        default_metric, default_direction = _sweep_default_objective(sweep_dir)
+        metric = objective or default_metric
+        chosen_direction = direction or default_direction
+        status = scan_sweep(sweep_dir)
+        rows = _sweep_child_rows(sweep_dir, status, metric)
+        payload: dict[str, Any] = {
+            "sweep_dir": str(sweep_dir),
+            "sweep_id": status.sweep_id,
+            "sweep_hash": status.sweep_hash,
+            "counts": {
+                "active": len(status.current),
+                "completed": len(status.completed),
+                "outstanding": len(status.outstanding),
+                "missing": len(status.missing),
+                "retired": len(status.retired),
+                "by_state": status.counts(),
+            },
+            "objective": {"metric": metric, "direction": chosen_direction},
+            "children": rows,
+        }
+        if compare:
+            comparison: dict[str, Any]
+            present = [c for c in status.current if not c.missing]
+            if len(present) < 2:
+                comparison = {
+                    "comparable": True,
+                    "ranked": [],
+                    "unranked": [],
+                    "warnings": [],
+                    "note": (
+                        f"need at least two present active children to rank "
+                        f"(found {len(present)})"
+                    ),
+                }
+            else:
+                result = compare_sweep(
+                    sweep_dir,
+                    gates=_FULLFRAME_COMPATIBILITY_GATES,
+                    objective=Objective(metric, direction=chosen_direction),
+                    project=SATI_PROJECT,
+                    command="train",
+                    refresh=False,
+                )
+                comparison = {
+                    "comparable": result.comparable,
+                    "gates": [
+                        {
+                            "gate": check.gate,
+                            "compatible": check.compatible,
+                            "status": check.status,
+                            "detail": check.detail,
+                        }
+                        for check in result.compatibility.checks
+                    ],
+                    "ranked": [
+                        {
+                            "rank": r.rank,
+                            "label": r.label,
+                            "run_dir": str(r.run_dir),
+                            "value": r.metric_value,
+                            "values": dict(r.axis_values),
+                        }
+                        for r in result.ranked
+                    ],
+                    "unranked": [
+                        {
+                            "label": u.label,
+                            "run_dir": str(u.run_dir),
+                            "state": u.state,
+                            "reason": u.reason,
+                        }
+                        for u in result.unranked
+                    ],
+                    "warnings": list(result.warnings),
+                }
+            payload["comparison"] = comparison
+
+    if fmt == "json":
+        typer.echo(json.dumps(payload, indent=2, default=str))
+        return
+    counts = payload["counts"]
+    typer.echo(f"sweep {payload['sweep_id']} -> {payload['sweep_dir']}")
+    typer.echo(
+        f"{counts['completed']}/{counts['active']} complete, "
+        f"{counts['outstanding']} outstanding, {counts['missing']} missing, "
+        f"{counts['retired']} retired"
+    )
+    table = Table(show_header=True, header_style="bold")
+    for column in ("#", "values", "config_id", "state", metric):
+        table.add_column(column)
+    for row in rows:
+        values = ", ".join(f"{k}={v}" for k, v in row["values"].items())
+        state = row["state"] if row["in_definition"] else f"{row['state']} (retired)"
+        best = row["best_metric"]
+        table.add_row(
+            str(row["index"]),
+            values,
+            str(row["config_id"]),
+            state,
+            "-"
+            if best is None
+            else (f"{best:.4f}" if isinstance(best, (int, float)) else str(best)),
+        )
+    console.print(table)
+    if "comparison" in payload:
+        comparison = payload["comparison"]
+        typer.echo(f"ranking by {metric} ({chosen_direction}):")
+        if comparison.get("note"):
+            typer.echo(f"  {comparison['note']}")
+        if not comparison.get("comparable", True):
+            for gate in comparison.get("gates", ()):
+                if not gate.get("compatible", True):
+                    detail = f": {gate['detail']}" if gate.get("detail") else ""
+                    typer.echo(
+                        f"  not comparable ({gate['gate']} — {gate['status']}){detail}"
+                    )
+        for r in comparison["ranked"]:
+            typer.echo(f"  {r['rank']}. {r['label']}: {r['value']:.4f}")
+        for u in comparison["unranked"]:
+            typer.echo(f"  unranked: {u['label']} [{u['state']}] {u['reason']}")
+        for warning in comparison.get("warnings", ()):
+            typer.echo(f"  warning: {warning}")

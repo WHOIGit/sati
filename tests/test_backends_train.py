@@ -115,7 +115,7 @@ class FakeBackend:
         self.calls = []
 
     def train(self, data_yaml, cfg, *, resume_from=None):
-        self.calls.append(("train", data_yaml, resume_from, cfg.model.weights.model_dump()))
+        self.calls.append(("train", data_yaml, resume_from, cfg.model.ultralytics.weights.model_dump()))
         root = self.root or (cfg.training_outputs.backend.dir / "ultralytics")
         weights = root / "weights"
         weights.mkdir(parents=True, exist_ok=True)
@@ -275,7 +275,7 @@ def test_execute_train_run_honbu_steps_best_progress_and_artifacts(
     assert manifest.data["best"]["metrics"]["validation.map50_95"] == pytest.approx(0.45)
     assert manifest.data["progress"]["epoch"] == 1
     assert manifest.data["progress"]["epochs_completed"] == 2
-    assert manifest.satisfied_steps() == frozenset({"gate", "fit", "metrics", "figures"})
+    assert manifest.satisfied_steps() == frozenset({"gate", "fit", "metrics", "eval", "figures"})
     events = [entry["event"] for entry in manifest.data["timeline"]]
     if figures_enabled:
         assert "step:figures:completed" in events
@@ -535,7 +535,7 @@ def test_cli_train_fork_from_best_last_and_explicit_weights_override(tmp_path, m
             "train",
             "--fork-from",
             str(parent_dir),
-            f"model.weights.uri={explicit_ckpt}",
+            f"model.ultralytics.weights.uri={explicit_ckpt}",
             "training_outputs.dir=fork_explicit",
             "training_outputs.dir_template=null",
         ],
