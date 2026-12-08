@@ -1202,3 +1202,73 @@ def test_prepare_allows_active_sweep_block_and_inspect_config_resolved_sweep_dir
     assert payload["valid"] is True
     assert payload["sweep"]["work"]["fits_outstanding"] == 2
     assert len(payload["sweep"]["deferred_checks"]) == 0
+
+
+def test_training_val_parity_knobs_defaults_hashing_and_callbacks(tmp_path):
+    anns = _make_coco_dataset(tmp_path)
+    base_cfg = compose_and_resolve(
+        [f"data.source.uri={anns}", "model.num_classes=1", "slicing.nominal_slice_size=128"],
+        command="train",
+    )
+    pad_cfg = compose_and_resolve(
+        [
+            f"data.source.uri={anns}",
+            "model.num_classes=1",
+            "slicing.nominal_slice_size=128",
+            "training.val_rect_pad=true",
+        ],
+        command="train",
+    )
+    amp_cfg = compose_and_resolve(
+        [
+            f"data.source.uri={anns}",
+            "model.num_classes=1",
+            "slicing.nominal_slice_size=128",
+            "training.val_amp=true",
+        ],
+        command="train",
+    )
+    assert base_cfg.training.val_rect_pad is False
+    assert base_cfg.training.val_amp is False
+    assert config_hash(base_cfg, "train") != config_hash(pad_cfg, "train")
+    assert config_hash(base_cfg, "train") != config_hash(amp_cfg, "train")
+    assert config_hash(base_cfg, "eval") == config_hash(pad_cfg, "eval")
+    assert config_hash(base_cfg, "eval") == config_hash(amp_cfg, "eval")
+
+    # Default (val_rect_pad=False, val_amp=False): disables rect/pad, resets loader, forces FP32 val
+    reset_calls = [0]
+    dataset = SimpleNamespace(rect=True, batch_shapes=np.full((3, 2), 160, dtype=int))
+    loader = SimpleNamespace(dataset=dataset, reset=lambda: reset_calls.__setitem__(0, reset_calls[0] + 1))
+    tracker_default = _EpochTracker(
+        cfg=base_cfg, evaluator=None, native_root=tmp_path / "nat1", resuming=False
+    )
+    tracker_default.on_train_start(SimpleNamespace(test_loader=loader))
+    assert dataset.rect is False
+    assert np.all(dataset.batch_shapes == 128)
+    assert reset_calls[0] == 1
+
+    val_train = SimpleNamespace(training=True, args=SimpleNamespace(quantize=16))
+    val_standalone = SimpleNamespace(training=False, args=SimpleNamespace(quantize=16))
+    tracker_default.on_val_start(val_train)
+    tracker_default.on_val_start(val_standalone)
+    assert val_train.args.quantize is None
+    assert val_standalone.args.quantize == 16
+
+    # Opt-in (val_rect_pad=True, val_amp=True): preserves Ultralytics defaults untouched
+    dataset2 = SimpleNamespace(rect=True, batch_shapes=np.full((3, 2), 160, dtype=int))
+    reset_calls2 = [0]
+    loader2 = SimpleNamespace(dataset=dataset2, reset=lambda: reset_calls2.__setitem__(0, reset_calls2[0] + 1))
+    tracker_pad = _EpochTracker(
+        cfg=pad_cfg, evaluator=None, native_root=tmp_path / "nat2", resuming=False
+    )
+    tracker_pad.on_train_start(SimpleNamespace(test_loader=loader2))
+    assert dataset2.rect is True
+    assert np.all(dataset2.batch_shapes == 160)
+    assert reset_calls2[0] == 0
+
+    val_amp_obj = SimpleNamespace(training=True, args=SimpleNamespace(quantize=16))
+    tracker_amp = _EpochTracker(
+        cfg=amp_cfg, evaluator=None, native_root=tmp_path / "nat3", resuming=False
+    )
+    tracker_amp.on_val_start(val_amp_obj)
+    assert val_amp_obj.args.quantize == 16

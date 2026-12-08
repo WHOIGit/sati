@@ -248,6 +248,32 @@ class _EpochTracker:
                 self.best_monitored_score = float(mon)
                 self.best_monitored_epoch = epoch
 
+    def on_train_start(self, trainer: Any) -> None:
+        if self.cfg.training.val_rect_pad:
+            return
+        test_loader = getattr(trainer, "test_loader", None)
+        dataset = getattr(test_loader, "dataset", None)
+        if dataset is None:
+            return
+        if hasattr(dataset, "rect"):
+            dataset.rect = False
+        batch_shapes = getattr(dataset, "batch_shapes", None)
+        if batch_shapes is not None and self.cfg.model.imgsz is not None:
+            try:
+                batch_shapes[:] = int(self.cfg.model.imgsz)
+            except Exception:
+                pass
+        if hasattr(test_loader, "reset"):
+            test_loader.reset()
+
+    def on_val_start(self, validator: Any) -> None:
+        if not getattr(validator, "training", False):
+            return
+        if not self.cfg.training.val_amp:
+            args = getattr(validator, "args", None)
+            if args is not None and hasattr(args, "quantize"):
+                args.quantize = None
+
     def on_val_end(self, validator: Any, *, model: Any) -> None:
         if not getattr(validator, "training", False):
             return
@@ -413,6 +439,8 @@ class UltralyticsBackend:
             if evaluator is not None:
                 kwargs["save_json"] = True
             if hasattr(model, "add_callback"):
+                model.add_callback("on_train_start", tracker.on_train_start)
+                model.add_callback("on_val_start", tracker.on_val_start)
                 model.add_callback(
                     "on_val_end",
                     lambda validator: tracker.on_val_end(validator, model=model),

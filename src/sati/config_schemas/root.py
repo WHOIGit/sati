@@ -244,6 +244,11 @@ class TrainingConfig(StrictModel):
     # Hardware placement is a directive, not experiment behavior.
     device: Annotated[str | None, DIRECTIVE] = None
     patience: int | None = Field(default=None, ge=1)
+    # Validation parity with `sati eval`: disable Ultralytics's pad=0.5 rectangular
+    # val border and fp16 val autocast by default so in-training full-frame callbacks
+    # track canonical `sati eval` closely.
+    val_rect_pad: bool = False
+    val_amp: bool = False
     yolo_augment: YoloAugmentConfig = Field(default_factory=YoloAugmentConfig)
 
 

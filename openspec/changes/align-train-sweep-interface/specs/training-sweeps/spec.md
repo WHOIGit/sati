@@ -58,7 +58,7 @@ SATI SHALL hold a per-target advisory lock (`.sati-locks`) around every training
 
 ### Requirement: Checkpointing policy and per-epoch full-frame eval
 
-`RootConfig` SHALL declare `checkpointing` with `monitor` (default `fullframe.mAP50_95`), `mode` (`min` | `max`, default `max`), and `resume_from_last` (`DIRECTIVE`, default `true`). Single-process Ultralytics training SHALL evaluate full-frame metrics in an `on_val_end` callback reusing validation slice predictions (`save_json=True`), tracking full-frame and tile best epochs independently and snapshotting checkpoints on `on_model_save`.
+`RootConfig` SHALL declare `checkpointing` (`monitor` default `fullframe.mAP50_95`, `mode` default `max`, `resume_from_last` `DIRECTIVE` default `true`) and `training.val_rect_pad` / `training.val_amp` (both default `false`). Single-process Ultralytics training SHALL disable validation `pad=0.5` border (`val_rect_pad=false`) and FP16 val autocast (`val_amp=false`), run full-frame eval in `on_val_end` (`save_json=True`), and snapshot checkpoints in `on_model_save`.
 
 #### Scenario: Monitored full-frame checkpoint selection
 - **WHEN** training runs with default `checkpointing.monitor=fullframe.mAP50_95` and `checkpointing.mode=max`

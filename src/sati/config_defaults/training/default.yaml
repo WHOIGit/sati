@@ -3,3 +3,5 @@ batch: 16
 lr: null
 device: null
 patience: null
+val_rect_pad: false
+val_amp: false
