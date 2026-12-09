@@ -1,4 +1,4 @@
-"""Tests for the four-stage ichthyolith tuning campaign configs and driver."""
+"""Tests for the five-stage ichthyolith tuning campaign configs and driver."""
 
 from __future__ import annotations
 
@@ -22,11 +22,12 @@ def _load_driver():
     return mod
 
 
-def test_all_four_campaign_stages_preview_cleanly(monkeypatch):
+def test_all_five_campaign_stages_preview_cleanly(monkeypatch):
     monkeypatch.chdir(REPO_ROOT)
     driver = _load_driver()
     expected = {
         "geometry": (16, 16),
+        "min_area_ratio": (4, 4),
         "model_aug": (12, 1),
         "optim": (4, 1),
         "confirm": (3, 1),
@@ -77,7 +78,7 @@ def test_promote_across_all_stages_composes_cleanly_from_state_dir(tmp_path, mon
     assert (fake_configs / "slicing" / "ichthyolith-tuning-test-geom.yaml").is_file()
 
     # Verify loading the saved state YAML from outside configs/ with --config-dir fake_configs
-    stage2_yaml = state_dir / "model_aug.yaml"
+    stage2_yaml = state_dir / "min_area_ratio.yaml"
     driver.save_input(stage2_yaml, root, header=driver.ROOT_HEADER)
     from honbu.flow import load_config
     from sati.project import SATI_PROJECT, TRAIN
@@ -85,7 +86,7 @@ def test_promote_across_all_stages_composes_cleanly_from_state_dir(tmp_path, mon
     loaded_s2 = load_config(
         "file",
         stage2_yaml,
-        overrides=("sweep=ichthyolith-tuning/model_aug",),
+        overrides=("sweep=ichthyolith-tuning/min_area_ratio",),
         extra_dirs=(fake_configs,),
         project=SATI_PROJECT,
         command=TRAIN,
@@ -97,7 +98,24 @@ def test_promote_across_all_stages_composes_cleanly_from_state_dir(tmp_path, mon
     assert loaded_s2.composed["slicing"]["overlap_ratio"] == 0.05
     assert loaded_s2.composed["slicing"]["size_gate_px"] == 16
 
-    # 2. Promote model_aug winner (yolo26m + scale=0.25)
+    # 2. Promote min_area_ratio winner (0.10)
+    mar_run = tmp_path / "mar_child"
+    (mar_run / "config").mkdir(parents=True)
+    mar_slicing = dict(loaded_s2.composed["slicing"])
+    mar_slicing["min_area_ratio"] = 0.10
+    (mar_run / "config" / "composed.yaml").write_text(
+        yaml.safe_dump({"slicing": mar_slicing}, sort_keys=False), encoding="utf-8"
+    )
+    mar_child = SimpleNamespace(gate_value="test-mar", run_dir=mar_run)
+    driver.promote(
+        "min_area_ratio",
+        root,
+        {"slicing.min_area_ratio": 0.10},
+        mar_child,
+        configs_dir=fake_configs,
+    )
+
+    # 3. Promote model_aug winner (yolo26m + scale=0.25)
     ma_run = tmp_path / "ma_child"
     (ma_run / "config").mkdir(parents=True)
     (ma_run / "config" / "composed.yaml").write_text(
@@ -151,6 +169,7 @@ def test_promote_across_all_stages_composes_cleanly_from_state_dir(tmp_path, mon
         command=TRAIN,
     )
     assert loaded_final.composed["slicing"]["size_gate_px"] == 16
+    assert loaded_final.composed["slicing"]["min_area_ratio"] == 0.10
     assert loaded_final.composed["slicing"]["level_policy"] == {
         "kind": "auto",
         "downsample_factor": 3.0,

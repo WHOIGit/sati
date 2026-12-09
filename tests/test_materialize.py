@@ -344,3 +344,25 @@ def test_materialize_records_grayscale_color_mode_and_reusable_hash(tmp_path):
     assert meta.hashes["prepared_dataset_hash"].value == identity.prepared_dataset_hash
     assert all(verify_metadata_hashes(meta).values())
     assert prepared_product_reusable(root, res.config.data.prepared.prepared_dataset_hash)
+
+
+def test_materialize_dataset_on_frame_callback(tmp_path):
+    ds = _write_dataset(tmp_path)
+    cfg = _cfg(tmp_path)
+    events: list[tuple[str, int, int, int]] = []
+
+    materialize_dataset(
+        ds,
+        cfg,
+        tmp_path / "out",
+        on_frame=lambda frame, done, total, slices: events.append(
+            (frame.fullframe_id, done, total, slices)
+        ),
+    )
+
+    assert len(events) == 2
+    assert [(fid, done, total) for fid, done, total, _ in events] == [
+        ("1", 1, 2),
+        ("2", 2, 2),
+    ]
+    assert all(slices > 0 for _, _, _, slices in events)

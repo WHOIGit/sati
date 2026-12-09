@@ -1295,3 +1295,48 @@ def test_eval_registers_artifacts_directory_when_enabled(tmp_path, monkeypatch):
     sa_artifacts = Manifest.load(standalone_root / "sa_art").data["artifacts"]
     assert sa_artifacts["artifacts"] == "artifacts"
     assert len(rendered_dirs) == 2
+
+
+def test_prepare_progress_bar_and_quiet_flag(tmp_path):
+    annotations = _write_tiny_coco(tmp_path)
+    split_file = tmp_path / "splits.toml"
+    split_file.write_text('training = ["img1.png"]\nvalidation = ["img2.png"]\n')
+
+    base_args = [
+        f"data.source.uri={annotations}",
+        f"data.source.split_file={split_file}",
+        "model.num_classes=2",
+        "slicing.nominal_slice_size=128",
+        "slicing.overlap_ratio=0.2",
+        "slicing.size_gate_px=4",
+        "slicing.min_area_ratio=0.2",
+        f"prepared_cache_root={tmp_path / 'prepared'}",
+        "prepare_outputs.dir_template=null",
+    ]
+
+    r_default = runner.invoke(
+        app,
+        ["prepare", *base_args, "prepare_outputs.dir=prep_default"],
+    )
+    assert r_default.exit_code == 0, r_default.output
+    assert "Preparing frames" in r_default.output
+    assert "2/2" in r_default.output
+    assert "prepared " in r_default.output
+
+    r_quiet = runner.invoke(
+        app,
+        ["prepare", "--quiet", *base_args, "prepare_outputs.dir=prep_quiet"],
+    )
+    assert r_quiet.exit_code == 0, r_quiet.output
+    assert "Preparing frames" not in r_quiet.output
+    assert "prepared " in r_quiet.output
+    cli_txt = (tmp_path / "prepared" / "prep_quiet" / "config" / "cli.txt").read_text().strip()
+    assert "--quiet" in cli_txt
+
+    r_short_q = runner.invoke(
+        app,
+        ["prepare", "-q", *base_args, "prepare_outputs.dir=prep_short_q"],
+    )
+    assert r_short_q.exit_code == 0, r_short_q.output
+    assert "Preparing frames" not in r_short_q.output
+    assert "prepared " in r_short_q.output

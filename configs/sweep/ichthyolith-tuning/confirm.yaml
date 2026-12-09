@@ -1,5 +1,5 @@
 # @package sweep
-# Stage 4 (all stage winners folded in): 3-seed confirmation on the final config.
+# Stage 5 (all stage winners folded in): 3-seed confirmation on the final config.
 #   sati train ichthyolith-tuning sweep=ichthyolith-tuning/confirm
 name: ichthyolith-tuning-confirm
 axes:

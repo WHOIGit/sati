@@ -13,6 +13,7 @@ never whole-dataset buffering (§5 memory note).
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -293,10 +294,18 @@ def write_data_yaml(
 
 
 def materialize_dataset(
-    dataset: IngestedDataset, cfg: RootConfig, dataset_root: Path | str
+    dataset: IngestedDataset,
+    cfg: RootConfig,
+    dataset_root: Path | str,
+    *,
+    on_frame: Callable[[IngestedFrame, int, int, int], None] | None = None,
 ) -> Path:
     """The work of ``prepare`` (§5): slice every frame, write all four manifests,
-    the ``_metadata.json`` sidecar, and the YOLO training tree. Returns the root."""
+    the ``_metadata.json`` sidecar, and the YOLO training tree. Returns the root.
+
+    If ``on_frame`` is provided, it is called after each frame finishes with
+    ``(frame, completed_frames, total_frames, frame_slice_count)``.
+    """
     dataset_root = Path(dataset_root)
     anns_by_frame: dict[str, list[IngestedAnnotation]] = {}
     for ann in dataset.annotations:
@@ -329,7 +338,10 @@ def materialize_dataset(
     fullframe_rows: list[dict] = []
     slice_rows: list[dict] = []
     slice_ann_rows: list[dict] = []
-    for frame in dataset.frames:  # sequential: one frame + stack in memory at a time
+    total_frames = len(dataset.frames)
+    for completed_frames, frame in enumerate(
+        dataset.frames, start=1
+    ):  # sequential: one frame + stack in memory at a time
         output = materialize_frame(
             frame,
             anns_by_frame.get(frame.fullframe_id, []),
@@ -352,6 +364,8 @@ def materialize_dataset(
         )
         slice_rows.extend(output.slice_rows)
         slice_ann_rows.extend(output.slice_ann_rows)
+        if on_frame is not None:
+            on_frame(frame, completed_frames, total_frames, len(output.slice_rows))
 
     manifests_dir = dataset_root / "manifests"
     write_manifest(build_table(FULLFRAMES_SCHEMA, fullframe_rows), manifests_dir / "fullframes.parquet")
@@ -412,6 +426,7 @@ def execute_prepare(
     cfg: RootConfig,
     *,
     dataset: IngestedDataset | None = None,
+    on_frame: Callable[[IngestedFrame, int, int, int], None] | None = None,
 ) -> tuple[Path, dict[int, int]]:
     """``sati prepare`` (§5): ingest → resolve splits → materialize into the run
     directory. Returns ``(dataset_root, per-level slice counts)`` — the counts
@@ -421,7 +436,7 @@ def execute_prepare(
     loaded_dataset = dataset if dataset is not None else load_source_dataset(cfg)
     if cfg.prepare_outputs.dir is None:
         raise IngestError("prepare_outputs.dir was not resolved")
-    root = materialize_dataset(loaded_dataset, cfg, cfg.prepare_outputs.dir)
+    root = materialize_dataset(loaded_dataset, cfg, cfg.prepare_outputs.dir, on_frame=on_frame)
     slices = read_manifest(root / "manifests" / "slices.parquet", SLICES_SCHEMA)
     per_level: dict[int, int] = {}
     for level in slices.column("level").to_pylist():

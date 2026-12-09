@@ -1,4 +1,4 @@
-"""Four-stage ichthyolith tuning campaign driver on coco-ichthyoliths-2026-11-18.
+"""Five-stage ichthyolith tuning campaign driver on coco-ichthyoliths-2026-11-18.
 
 Launch through ``REPORTS/run-ichthyolith-tuning-campaign.sh`` (single command,
 flock-guarded, resumable across interruptions). Modeled on dojo's
@@ -33,7 +33,7 @@ ROOT = CONFIGS / "ichthyolith-tuning.yaml"
 STATE = Path("runs/ichthyolith-tuning/campaign")
 REPORT = Path("REPORTS/ichthyolith-tuning-results.md")
 METRIC = "fullframe.mAP50_95"
-STAGES: tuple[str, ...] = ("geometry", "model_aug", "optim", "confirm")
+STAGES: tuple[str, ...] = ("geometry", "min_area_ratio", "model_aug", "optim", "confirm")
 ROOT_HEADER = (
     "# @package _global_\n"
     "# Ichthyolith tuning campaign root. Stage winners are published here.\n"
@@ -140,7 +140,7 @@ def ensure_prepared_products(
             f"{timestamp()} Preparing {stage} product {idx + 1}/{len(configs)} "
             f"(policy={child['slicing']['level_policy']}, "
             f"overlap={child['slicing']['overlap_ratio']}, "
-            f"size_gate={child['slicing']['size_gate_px']})",
+            f"min_area_ratio={child['slicing']['min_area_ratio']})",
             flush=True,
         )
         subprocess.run(sati_cmd("prepare", "-c", str(prep_yaml)), check=True)
@@ -231,7 +231,7 @@ def promote(
 ) -> None:
     """Publish a stage winner cleanly into ``configs/ichthyolith-tuning.yaml``."""
     composed = read_yaml(Path(child.run_dir) / "config" / "composed.yaml")
-    if stage == "geometry":
+    if stage in ("geometry", "min_area_ratio"):
         option = f"ichthyolith-tuning-{child.gate_value}"
         save_input(configs_dir / "slicing" / f"{option}.yaml", composed["slicing"])
         _set_group_override(root, "slicing", option)
@@ -287,7 +287,7 @@ def write_report(
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run or preview the 4-stage ichthyolith tuning sweep campaign."
+        description="Run or preview the 5-stage ichthyolith tuning sweep campaign."
     )
     parser.add_argument(
         "--plan",

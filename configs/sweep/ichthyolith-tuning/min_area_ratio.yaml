@@ -1,0 +1,8 @@
+# @package sweep
+# Stage 2 (winning geometry folded in): clipped-GT min_area_ratio ablation.
+# Tests how aggressively to drop border-clipped boxes from per-slice YOLO
+# training labels (0.20 reuses the Stage 1 prepared product).
+#   sati train ichthyolith-tuning sweep=ichthyolith-tuning/min_area_ratio
+name: ichthyolith-tuning-min-area-ratio
+axes:
+  slicing.min_area_ratio: [0.05, 0.10, 0.20, 0.40]

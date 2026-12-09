@@ -1,5 +1,5 @@
 # @package _global_
-# Common settings for the four-stage ichthyolith tuning campaign on
+# Common settings for the five-stage ichthyolith tuning campaign on
 # coco-ichthyoliths-2026-11-18 (223 fullframes, 180 train / 43 val).
 # Portable for remote GPU hosts (e.g. L40 48 GB): prepared products default to
 # ./.cache/prepared_datasets (override via prepared_cache_root=...).

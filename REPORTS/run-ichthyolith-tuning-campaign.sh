@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Four-stage ichthyolith tuning sweep campaign on coco-ichthyoliths-2026-11-18.
+# Five-stage ichthyolith tuning sweep campaign on coco-ichthyoliths-2026-11-18.
 #
 # Preview all stages (read-only, nothing written):
 #   nix develop -c bash REPORTS/run-ichthyolith-tuning-campaign.sh --plan

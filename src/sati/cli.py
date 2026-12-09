@@ -54,6 +54,15 @@ from honbu.materialize import (
 from honbu.sweeps import CHILD_COORDINATE_NAME, is_sweep_dir, scan_sweep, write_commands
 from pydantic import ValidationError
 from rich.console import Console
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    SpinnerColumn,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
 from rich.table import Table
 
 from sati.checkpoints import InferenceContract, apply_inference_contract
@@ -262,6 +271,7 @@ def _format_cli_argv(
     fmt: str | None = None,
     clobber: bool = False,
     resume: bool = False,
+    quiet: bool = False,
     extra_args: Sequence[str] = (),
 ) -> str:
     tokens = ["sati", command]
@@ -291,6 +301,8 @@ def _format_cli_argv(
         tokens.append("--clobber")
     if resume:
         tokens.append("--resume")
+    if quiet:
+        tokens.append("--quiet")
     tokens.extend(extra_args)
     return shlex.join(tokens)
 
@@ -512,6 +524,10 @@ def prepare(
     resolved: ResolvedOpt = None,
     config_dir: ConfigDirsOpt = None,
     clobber: ClobberOpt = False,
+    quiet: Annotated[
+        bool,
+        typer.Option("--quiet", "-q", help="Suppress progress bar output."),
+    ] = False,
 ) -> None:
     """Prepare [CONFIG] from raw COCO/YOLO data and build a reusable prepared product."""
     from sati.materialize import execute_prepare
@@ -560,6 +576,7 @@ def prepare(
             resolved=resolved,
             config_dirs=extra,
             clobber=clobber,
+            quiet=quiet,
             extra_args=ctx.args,
         )
         with open_run(
@@ -570,7 +587,43 @@ def prepare(
             clobber=clobber,
         ) as run:
             emit_warnings(run.warnings)
-            root, per_level = execute_prepare(run.config, dataset=identity.dataset)
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                MofNCompleteColumn(),
+                TextColumn("• {task.fields[slices]:,} slices"),
+                TimeElapsedColumn(),
+                TimeRemainingColumn(),
+                console=Console(stderr=True),
+                disable=quiet,
+            ) as progress:
+                initial_total = (
+                    len(identity.dataset.frames) if identity.dataset is not None else None
+                )
+                task_id = progress.add_task("Preparing frames", total=initial_total, slices=0)
+                total_slices = 0
+
+                def _on_frame(
+                    _frame: Any,
+                    completed: int,
+                    total: int,
+                    frame_slices: int,
+                ) -> None:
+                    nonlocal total_slices
+                    total_slices += frame_slices
+                    progress.update(
+                        task_id,
+                        total=total,
+                        completed=completed,
+                        slices=total_slices,
+                    )
+
+                root, per_level = execute_prepare(
+                    run.config,
+                    dataset=identity.dataset,
+                    on_frame=_on_frame,
+                )
             _complete_prepared_hashes(
                 run,
                 identity=identity,
