@@ -1,0 +1,19 @@
+# @package sweep
+# Stage 1: pyramid policy (1/2 start vs fullres x /2 vs /3 steps) x overlap.
+#   sati train ichthyolith-tuning sweep=ichthyolith-tuning/geometry
+name: ichthyolith-tuning-geometry
+axes:
+  slicing.level_policy:
+    - kind: start_then_geometric
+      start_scale: 0.5
+      subsequent_downsample_factor: 2.0
+      stop_when_long_side_lte_nominal: true
+    - kind: start_then_geometric
+      start_scale: 0.5
+      subsequent_downsample_factor: 3.0
+      stop_when_long_side_lte_nominal: true
+    - kind: auto
+      downsample_factor: 2.0
+    - kind: auto
+      downsample_factor: 3.0
+  slicing.overlap_ratio: [0.20, 0.10, 0.05, 0.025]

@@ -1,0 +1,59 @@
+# @package _global_
+# Common settings for the four-stage ichthyolith tuning campaign on
+# coco-ichthyoliths-2026-11-18 (223 fullframes, 180 train / 43 val).
+# Portable for remote GPU hosts (e.g. L40 48 GB): prepared products default to
+# ./.cache/prepared_datasets (override via prepared_cache_root=...).
+defaults:
+  - /config
+  - override /model: yolo26s
+  - override /slicing: ichthyolith_default
+  - override /augmentation: ichthyolith_default
+  - _self_
+
+experiment:
+  name: ichthyolith-tuning
+
+data:
+  source:
+    uri: datasets/coco-ichthyoliths-2026-11-18/coco.json
+    image_root: datasets/coco-ichthyoliths-2026-11-18/images
+    split_file: datasets/coco-ichthyoliths-2026-11-18/all_fullframes_split.toml
+
+model:
+  num_classes: 4
+  imgsz: null
+
+prepared_cache_root: ./.cache/prepared_datasets
+
+training:
+  epochs: 100
+  patience: 20
+  batch: 16
+  lr: null
+  device: null
+  val_rect_pad: false
+  val_amp: false
+
+checkpointing:
+  monitor: fullframe.mAP50_95
+  mode: max
+  resume_from_last: true
+
+recombination:
+  intra_level:
+    class_agnostic: true
+  cross_level:
+    class_agnostic: true
+    enable_unresolved_cut_removal: true
+
+prediction:
+  confidence_threshold: 0.05
+
+rendering:
+  style_config: configs/experiment/v1/coco_2026_11_18/render.numbered.toml
+  kinds:
+    raw_level: false
+    level: false
+    raw_levels_stacked: false
+    levels_stacked: false
+    final: true

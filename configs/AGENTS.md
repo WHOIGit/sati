@@ -6,7 +6,7 @@ Authored local Hydra config roots and supporting config inputs for SATI runs.
 
 ## Ownership
 
-Owns `configs/experiment/` roots selected via positional `[CONFIG]` or `-c`/`--config` from the repository CWD, local config-group directories such as `configs/model/`, materialized defaults from `sati init`, and supporting inputs such as split TOML files and `rendering/style.toml`.
+Owns `configs/experiment/` and top-level campaign roots (such as `configs/ichthyolith-tuning*.yaml`) selected via positional `[CONFIG]` or `-c`/`--config` from the repository CWD, local config-group directories (`configs/model/`, `configs/slicing/`, `configs/augmentation/`, `configs/sweep/`), materialized defaults from `sati init`, and supporting inputs such as split TOML files and `rendering/style.toml`.
 
 ## Local Contracts
 

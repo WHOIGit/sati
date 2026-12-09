@@ -1,0 +1,7 @@
+# @package sweep
+# Stage 3 (winning geometry + model + augmentation folded in):
+# learning rate / optimizer sweep (null = Ultralytics auto vs explicit AdamW).
+#   sati train ichthyolith-tuning sweep=ichthyolith-tuning/optim
+name: ichthyolith-tuning-optim
+axes:
+  training.lr: [null, 0.0005, 0.001, 0.002]

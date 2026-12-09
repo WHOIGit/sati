@@ -8,9 +8,10 @@ mirrors dojo's `REPORTS/`.
 
 ## Ownership
 
-Owns human-readable Markdown reports under `REPORTS/`. Reports may summarize
-commands, outputs, decisions, and links to produced artifacts, but they do not
-own runtime code contracts.
+Owns human-readable Markdown reports and dojo-style multi-stage sweep campaign
+drivers (`run-*-campaign.sh`, `*_campaign.py`) under `REPORTS/`. Reports and
+campaign drivers may summarize commands, outputs, decisions, and links to
+produced artifacts, but they do not own runtime code contracts.
 
 ## Local Contracts
 

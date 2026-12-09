@@ -1,0 +1,13 @@
+# @package training.yolo_augment
+# Standard ichthyolith baseline augmentation: H+V flips (0/180 deg + mirrors) + mild HSV.
+hsv_h: 0.01
+hsv_s: 0.2
+hsv_v: 0.2
+translate: 0.0
+scale: 0.0
+flipud: 0.5
+fliplr: 0.5
+mosaic: 0.0
+close_mosaic: 0
+auto_augment: null
+erasing: 0.0

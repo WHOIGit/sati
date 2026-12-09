@@ -1,0 +1,16 @@
+# @package sweep
+# Stage 2 (winning geometry folded in): model capacity x covariant
+# augmentation presets. Batch stays fixed at 16 (fits yolo26n/s/m on L40 48 GB).
+# Note: stock Ultralytics supports exact H+V flips (flipud + fliplr = 0/180 deg
+# and mirrors) but has no discrete 90-degree rotation; continuous `degrees`
+# inflates axis-aligned boxes on elongated teeth and is not in YoloAugmentConfig.
+#   sati train ichthyolith-tuning sweep=ichthyolith-tuning/model_aug
+name: ichthyolith-tuning-model-aug
+axes:
+  model.ultralytics: [yolo26n, yolo26s, yolo26m]
+covariant_axes:
+  augment:
+    - {training.yolo_augment.flipud: 0.0, training.yolo_augment.fliplr: 0.0, training.yolo_augment.scale: 0.0, training.yolo_augment.mosaic: 0.0, training.yolo_augment.close_mosaic: 0}
+    - {training.yolo_augment.flipud: 0.5, training.yolo_augment.fliplr: 0.5, training.yolo_augment.scale: 0.0, training.yolo_augment.mosaic: 0.0, training.yolo_augment.close_mosaic: 0}
+    - {training.yolo_augment.flipud: 0.5, training.yolo_augment.fliplr: 0.5, training.yolo_augment.scale: 0.25, training.yolo_augment.mosaic: 0.0, training.yolo_augment.close_mosaic: 0}
+    - {training.yolo_augment.flipud: 0.5, training.yolo_augment.fliplr: 0.5, training.yolo_augment.scale: 0.25, training.yolo_augment.mosaic: 0.5, training.yolo_augment.close_mosaic: 10}

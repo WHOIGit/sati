@@ -1,0 +1,6 @@
+# @package _global_
+# Ichthyolith tuning campaign root. Stage winners are published here.
+# Edit common settings in configs/ichthyolith-tuning-base.yaml.
+defaults:
+  - ichthyolith-tuning-base
+  - _self_
