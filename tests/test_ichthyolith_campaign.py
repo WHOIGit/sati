@@ -35,7 +35,24 @@ def test_all_five_campaign_stages_preview_cleanly(monkeypatch):
     for stage, (n_children, n_products) in expected.items():
         plan = driver.preview_stage(stage, driver.ROOT)
         assert len(plan["children"]) == n_children, stage
-        assert len(driver.unique_slicing_configs(driver.ROOT, driver.recipe_for(stage))) == n_products
+        prep_cfgs = driver.unique_slicing_configs(driver.ROOT, driver.recipe_for(stage))
+        assert len(prep_cfgs) == n_products
+        assert "sweep" not in prep_cfgs[0]
+
+
+def test_generated_prepare_yaml_validates_with_sati_prepare(tmp_path, monkeypatch):
+    import json
+    import subprocess
+
+    monkeypatch.chdir(REPO_ROOT)
+    driver = _load_driver()
+    prep_cfgs = driver.unique_slicing_configs(driver.ROOT, driver.recipe_for("geometry"))
+    prep_yaml = tmp_path / "geometry_00.yaml"
+    prep_yaml.write_text("# @package _global_\n" + yaml.safe_dump(prep_cfgs[0], sort_keys=False))
+    out = subprocess.check_output(
+        driver.sati_cmd("inspect", "config", "-c", str(prep_yaml), "--command", "prepare", "--format", "json")
+    )
+    assert json.loads(out)["valid"] is True
 
 
 def test_promote_across_all_stages_composes_cleanly_from_state_dir(tmp_path, monkeypatch):

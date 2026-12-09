@@ -112,7 +112,7 @@ def unique_slicing_configs(
             continue
         seen.add(slicing_key)
         # Drop any sweep block from the standalone prepare config for clarity.
-        child["sweep"] = None
+        child.pop("sweep", None)
         unique.append(child)
     return unique
 
