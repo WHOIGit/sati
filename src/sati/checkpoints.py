@@ -6,9 +6,11 @@ import json
 import os
 import shutil
 import warnings
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import yaml
 from pydantic import BaseModel, ConfigDict
 
 from sati import __version__
@@ -130,6 +132,194 @@ def extract_inference_contract(path: Path | str) -> InferenceContract:
     return InferenceContract.model_validate(payload[CONTRACT_KEY])
 
 
+@dataclass(frozen=True)
+class ResolvedInferenceModel:
+    """Model artifact resolved for ``sati infer``.
+
+    ``contract`` is present for canonical SATI checkpoints and SATI exports with
+    an ``inference_config.yaml`` sidecar, and ``None`` for external Ultralytics
+    models (which run with SATI defaults and emit ``warning``).
+    """
+
+    model_path: Path
+    contract: InferenceContract | None
+    class_mapping: dict[int, str]
+    inferred_imgsz: int | None = None
+    warning: str | None = None
+    export_checkpoint_hash: str | None = None
+
+
+def _normalize_class_names(raw: Any) -> dict[int, str]:
+    if isinstance(raw, dict):
+        out: dict[int, str] = {}
+        for k, v in raw.items():
+            try:
+                out[int(k)] = str(v)
+            except (TypeError, ValueError):
+                continue
+        return dict(sorted(out.items()))
+    if isinstance(raw, (list, tuple)):
+        return {i: str(v) for i, v in enumerate(raw)}
+    return {}
+
+
+def _extract_imgsz(raw: Any) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int) and raw >= 1:
+        return raw
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        if (
+            all(isinstance(v, int) and not isinstance(v, bool) and v >= 1 for v in raw)
+            and raw[0] == raw[1]
+        ):
+            return int(raw[0])
+    return None
+
+
+def _contract_from_sidecar(sidecar_path: Path) -> tuple[InferenceContract, dict[str, Any]]:
+    raw = yaml.safe_load(sidecar_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise CheckpointContractError(f"invalid inference_config.yaml at {sidecar_path}")
+    export_info = raw.get("export")
+    if not isinstance(export_info, dict) or not export_info.get("artifact"):
+        raise CheckpointContractError(
+            f"{sidecar_path} is missing export.artifact metadata"
+        )
+    contract_payload = {k: v for k, v in raw.items() if k != "export"}
+    contract = InferenceContract.model_validate(contract_payload)
+    return contract, export_info
+
+
+def resolve_inference_model(model_ref: Path | str) -> ResolvedInferenceModel:
+    """Resolve a SATI checkpoint, SATI export sidecar/dir, or external Ultralytics model."""
+    candidate = Path(model_ref).resolve()
+    if not candidate.exists():
+        raise CheckpointContractError(f"model does not exist: {candidate}")
+
+    # 1. Directory input: look for SATI export sidecar (either directly or under models/).
+    if candidate.is_dir():
+        sidecar = next(
+            (
+                p
+                for p in (
+                    candidate / "inference_config.yaml",
+                    candidate / "models" / "inference_config.yaml",
+                )
+                if p.is_file()
+            ),
+            None,
+        )
+        if sidecar is not None:
+            contract, export_info = _contract_from_sidecar(sidecar)
+            artifact = (sidecar.parent / str(export_info["artifact"])).resolve()
+            if not artifact.exists():
+                raise CheckpointContractError(
+                    f"exported model artifact listed in {sidecar} does not exist: {artifact}"
+                )
+            return ResolvedInferenceModel(
+                model_path=artifact,
+                contract=contract,
+                class_mapping={int(k): v for k, v in contract.class_mapping.items()},
+                inferred_imgsz=_extract_imgsz(contract.model.get("imgsz")),
+                export_checkpoint_hash=(
+                    str(export_info["checkpoint_hash"])
+                    if export_info.get("checkpoint_hash")
+                    else None
+                ),
+            )
+        # External directory-format model (e.g. OpenVINO/SavedModel without SATI sidecar).
+        return ResolvedInferenceModel(
+            model_path=candidate,
+            contract=None,
+            class_mapping={},
+            inferred_imgsz=None,
+            warning=(
+                f"model {candidate.name!r} has no SATI inference contract; running in "
+                "external Ultralytics mode using default inference settings"
+            ),
+        )
+
+    # 2. File input with matching sibling inference_config.yaml (e.g. exported .onnx).
+    sibling_sidecar = candidate.parent / "inference_config.yaml"
+    if sibling_sidecar.is_file():
+        try:
+            contract, export_info = _contract_from_sidecar(sibling_sidecar)
+        except Exception:
+            contract, export_info = None, {}
+        if contract is not None and str(export_info.get("artifact")) == candidate.name:
+            return ResolvedInferenceModel(
+                model_path=candidate,
+                contract=contract,
+                class_mapping={int(k): v for k, v in contract.class_mapping.items()},
+                inferred_imgsz=_extract_imgsz(contract.model.get("imgsz")),
+                export_checkpoint_hash=(
+                    str(export_info["checkpoint_hash"])
+                    if export_info.get("checkpoint_hash")
+                    else None
+                ),
+            )
+
+    # 3. PyTorch checkpoint (.pt / .pth): check for embedded SATI contract, else external.
+    if candidate.suffix.lower() in {".pt", ".pth"}:
+        try:
+            contract = extract_inference_contract(candidate)
+            return ResolvedInferenceModel(
+                model_path=candidate,
+                contract=contract,
+                class_mapping={int(k): v for k, v in contract.class_mapping.items()},
+                inferred_imgsz=_extract_imgsz(contract.model.get("imgsz")),
+            )
+        except CheckpointContractError as exc:
+            if "lacks sati_inference_contract" not in str(exc):
+                raise
+        except MissingDependencyError:
+            raise
+        except Exception:
+            # Non-pickle / unreadable checkpoint: defer load failure to the backend so
+            # config validation errors surface before model loading.
+            pass
+
+        class_mapping: dict[int, str] = {}
+        inferred_imgsz: int | None = None
+        try:
+            torch = _torch()
+            payload = torch.load(candidate, map_location="cpu", weights_only=False)
+        except Exception:
+            payload = None
+        if isinstance(payload, dict):
+            raw_names = payload.get("names")
+            if raw_names is None:
+                model_obj = payload.get("model") or payload.get("ema")
+                raw_names = getattr(model_obj, "names", None)
+            class_mapping = _normalize_class_names(raw_names)
+            train_args = payload.get("train_args")
+            if isinstance(train_args, dict):
+                inferred_imgsz = _extract_imgsz(train_args.get("imgsz"))
+        return ResolvedInferenceModel(
+            model_path=candidate,
+            contract=None,
+            class_mapping=class_mapping,
+            inferred_imgsz=inferred_imgsz,
+            warning=(
+                f"checkpoint {candidate.name!r} lacks sati_inference_contract; running in "
+                "external Ultralytics mode using default inference settings"
+            ),
+        )
+
+    # 4. Other external model artifact (e.g. plain .onnx / .engine / .torchscript).
+    return ResolvedInferenceModel(
+        model_path=candidate,
+        contract=None,
+        class_mapping={},
+        inferred_imgsz=None,
+        warning=(
+            f"model {candidate.name!r} has no SATI inference contract; running in "
+            "external Ultralytics mode using default inference settings"
+        ),
+    )
+
+
 #: Slicing fields the checkpoint pins because they are model-coupled. The emitted
 #: slice size derives ``model.imgsz``, so a divergence would cut tiles at one size
 #: while telling the backend another; ``image_format`` has no infer-time effect at
@@ -146,8 +336,9 @@ GEOMETRY_SLICING_FIELDS = ("overlap_ratio", "level_policy", "max_levels")
 
 def apply_inference_contract(
     cfg: RootConfig,
-    checkpoint: Path | str,
+    checkpoint: Path | str | None = None,
     *,
+    contract: InferenceContract | None = None,
     pin_geometry: bool = False,
     command: CommandName | None = None,
 ) -> InferenceContract:
@@ -171,7 +362,10 @@ def apply_inference_contract(
     )
     from sati.hashing import config_hash as calculate_config_hash, config_id
 
-    contract = extract_inference_contract(checkpoint)
+    if contract is None:
+        if checkpoint is None:
+            raise CheckpointContractError("either checkpoint or contract must be supplied")
+        contract = extract_inference_contract(checkpoint)
 
     # Rebuild the contract's own view of itself *before* touching ``cfg``, so the
     # verifications below compare two independently stored things — the contract's

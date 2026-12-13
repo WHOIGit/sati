@@ -172,7 +172,7 @@ def test_execute_infer_writes_the_overlay_tree_per_frame(tmp_path):
     imgs.mkdir()
     for name in ("a", "b"):
         cv2.imwrite(str(imgs / f"{name}.png"), np.zeros((150, 250, 3), np.uint8))
-    cfg = _cfg(tmp_path)  # rendering on by default for infer (D8)
+    cfg = _cfg(tmp_path, ["infer_outputs.artifacts.enabled=true"])
     checkpoint = tmp_path / "fake.pt"
     checkpoint.write_bytes(b"checkpoint")
     out = execute_infer(
@@ -312,3 +312,127 @@ def test_infer_frame_rejects_backend_batch_cardinality_mismatch(tmp_path):
     cfg = _cfg(tmp_path, ["training.batch=4"])
     with pytest.raises(ValueError, match="returned .* for a batch of"):
         infer_frame("f1", np.zeros((200, 300, 3), np.uint8), cfg, ShortBackend())
+
+
+def test_prediction_batch_and_device_reach_backend(tmp_path):
+    class DeviceAwareBackend(EchoBackend):
+        def __init__(self):
+            super().__init__()
+            self.devices = []
+
+        def predict(self, slices, *, imgsz, confidence_threshold, iou, agnostic_nms, device=None):
+            self.devices.append(device)
+            return super().predict(
+                slices,
+                imgsz=imgsz,
+                confidence_threshold=confidence_threshold,
+                iou=iou,
+                agnostic_nms=agnostic_nms,
+            )
+
+    cfg = _cfg(tmp_path, ["training.batch=16", "prediction.batch=2", "prediction.device=cpu"])
+    backend = DeviceAwareBackend()
+    infer_frame("f1", np.zeros((200, 300, 3), np.uint8), cfg, backend)
+    assert all(b <= 2 for b in backend.batches)
+    assert backend.devices and all(d == "cpu" for d in backend.devices)
+
+
+def test_export_predictions_coco_and_yolo_with_zero_det_frame_and_roundtrip(tmp_path):
+    import json
+    import yaml
+
+    from sati.io import ingest_coco, ingest_yolo
+
+    imgs = tmp_path / "imgs"
+    imgs.mkdir()
+    cv2.imwrite(str(imgs / "has_det.png"), np.zeros((150, 250, 3), np.uint8))
+    cv2.imwrite(str(imgs / "empty.png"), np.zeros((150, 250, 3), np.uint8))
+
+    class SelectiveBackend(EchoBackend):
+        """Detects on the first image, returns nothing on the second."""
+
+        def __init__(self):
+            super().__init__(box=(10.0, 20.0, 70.0, 80.0), score=0.87, class_id=1)
+            self.call_idx = 0
+
+        def predict(self, slices, *, imgsz, confidence_threshold, iou, agnostic_nms):
+            self.call_idx += 1
+            if self.call_idx > 1:
+                return [[] for _ in slices]
+            return super().predict(
+                slices,
+                imgsz=imgsz,
+                confidence_threshold=confidence_threshold,
+                iou=iou,
+                agnostic_nms=agnostic_nms,
+            )
+
+    cfg = _cfg(
+        tmp_path,
+        [
+            "infer_outputs.coco.enabled=true",
+            "infer_outputs.yolo.enabled=true",
+            "infer_outputs.localisations.enabled=true",
+            "rendering.localisations.padding=0.2",
+        ],
+    )
+    checkpoint = tmp_path / "fake.pt"
+    checkpoint.write_bytes(b"checkpoint")
+    out = execute_infer(
+        cfg,
+        checkpoint=checkpoint,
+        input_path=imgs,
+        backend=SelectiveBackend(),
+        class_mapping={0: "denticle", 1: "tooth"},
+    )
+    assert out.is_file()
+
+    # 1. COCO full dataset JSON: bare filenames, 1-based ids, score included, zero-det frame present
+    coco_path = cfg.infer_outputs.coco.dir / "predictions.json"
+    assert coco_path.is_file()
+    coco = json.loads(coco_path.read_text())
+    assert set(coco) == {"images", "annotations", "categories"}
+    assert [im["file_name"] for im in coco["images"]] == ["empty.png", "has_det.png"]
+    assert all("/" not in im["file_name"] and "\\" not in im["file_name"] for im in coco["images"])
+    assert [im["id"] for im in coco["images"]] == [1, 2]
+    assert coco["categories"] == [{"id": 0, "name": "denticle"}, {"id": 1, "name": "tooth"}]
+    assert coco["annotations"]
+    for ann in coco["annotations"]:
+        assert ann["image_id"] == 1  # sorted discovery: empty.png is first -> gets detections
+        assert ann["category_id"] == 1
+        assert ann["iscrowd"] == 0
+        assert ann["score"] == pytest.approx(0.87)
+        x, y, w, h = ann["bbox"]
+        assert w > 0 and h > 0 and ann["area"] == pytest.approx(w * h)
+    # Round-trips through sati.io.ingest_coco with image_root=imgs
+    reingested_coco = ingest_coco(coco_path, image_root=imgs)
+    assert len(reingested_coco.frames) == 2
+    assert len(reingested_coco.annotations) == len(coco["annotations"])
+
+    # 2. YOLO prediction tree: 6-col labels with confidence, empty .txt for zero-det, symlinks, data.yaml
+    yolo_dir = cfg.infer_outputs.yolo.dir
+    assert (yolo_dir / "data.yaml").is_file()
+    spec = yaml.safe_load((yolo_dir / "data.yaml").read_text())
+    assert spec["names"] == {0: "denticle", 1: "tooth"}
+    assert spec["test"] == "images/holdout"
+    assert (yolo_dir / "images" / "holdout" / "empty.png").is_symlink()
+    assert (yolo_dir / "images" / "holdout" / "has_det.png").is_symlink()
+    det_lines = (yolo_dir / "labels" / "holdout" / "empty.txt").read_text().splitlines()
+    empty_lines = (yolo_dir / "labels" / "holdout" / "has_det.txt").read_text().splitlines()
+    assert len(det_lines) == len(coco["annotations"])
+    assert empty_lines == []
+    for line in det_lines:
+        parts = line.split()
+        assert len(parts) == 6
+        assert int(parts[0]) == 1
+        assert float(parts[5]) == pytest.approx(0.87, abs=1e-5)
+    # Round-trips through sati.io.ingest_yolo (ignores 6th confidence column)
+    reingested_yolo = ingest_yolo(yolo_dir)
+    assert len(reingested_yolo.frames) == 2
+    assert len(reingested_yolo.annotations) == len(det_lines)
+
+    # 3. ROI localisations chips written only for frame with detections
+    loc_dir = cfg.infer_outputs.localisations.dir
+    assert (loc_dir / "empty").is_dir()
+    assert len(list((loc_dir / "empty").glob("*.png"))) == len(det_lines)
+    assert not (loc_dir / "has_det").exists()

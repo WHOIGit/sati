@@ -334,8 +334,18 @@ def test_only_the_confidence_cutoff_of_prediction_is_hashed():
 
 def test_prediction_change_moves_no_identity(tmp_path):
     base = _cfg(tmp_path)
-    changed = _cfg(tmp_path, ["prediction.iou=0.35", "prediction.agnostic_nms=true"])
+    changed = _cfg(
+        tmp_path,
+        [
+            "prediction.iou=0.35",
+            "prediction.agnostic_nms=true",
+            "prediction.batch=8",
+            "prediction.device=cpu",
+        ],
+    )
     assert changed.prediction.iou == 0.35
+    assert changed.prediction.batch == 8
+    assert changed.prediction.device == "cpu"
     assert config_hash(base, "infer") == config_hash(changed, "infer")
     assert config_hash_source(base, "infer") == config_hash_source(changed, "infer")
     for identity in (
@@ -361,7 +371,13 @@ def test_prediction_is_recorded_in_the_resolved_artifact(tmp_path):
         pass
     root = tmp_path / "run"
     doc = yaml.safe_load((root / "config" / "resolved.yaml").read_text())
-    assert doc["prediction"] == {"confidence_threshold": 0.05, "iou": 0.7, "agnostic_nms": False}
+    assert doc["prediction"] == {
+        "confidence_threshold": 0.05,
+        "iou": 0.7,
+        "agnostic_nms": False,
+        "batch": None,
+        "device": None,
+    }
     assert "prediction" in (root / "config" / "composed.yaml").read_text()
 
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 import shlex
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
@@ -9,6 +11,9 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import typer
+import yaml
+from omegaconf import OmegaConf
+from typer.core import TyperCommand
 from honbu import HashEntry, RefusalError
 from honbu.cli import (
     confirm,
@@ -65,7 +70,12 @@ from rich.progress import (
 )
 from rich.table import Table
 
-from sati.checkpoints import InferenceContract, apply_inference_contract
+from sati.checkpoints import (
+    InferenceContract,
+    ResolvedInferenceModel,
+    apply_inference_contract,
+    resolve_inference_model,
+)
 from sati.config_loader import (
     PreparedIdentity,
     check_authored_invariants,
@@ -269,6 +279,9 @@ def _format_cli_argv(
     to: str | None = None,
     input_path: Path | None = None,
     fmt: str | None = None,
+    export: Sequence[str] = (),
+    render_preview: bool = False,
+    render_localisations: str | None = None,
     clobber: bool = False,
     resume: bool = False,
     quiet: bool = False,
@@ -286,7 +299,7 @@ def _format_cli_argv(
     for entry in config_dirs:
         tokens.extend(["--config-dir", str(entry)])
     if checkpoint is not None:
-        tokens.extend(["--checkpoint", str(checkpoint)])
+        tokens.extend(["--model" if command == "infer" else "--checkpoint", str(checkpoint)])
     if name is not None:
         tokens.extend(["--name", name])
     if output is not None:
@@ -297,6 +310,15 @@ def _format_cli_argv(
         tokens.extend(["--input", str(input_path)])
     if fmt is not None:
         tokens.extend(["--format", fmt])
+    for exp in export:
+        tokens.extend(["--export", exp])
+    if render_preview:
+        tokens.append("--render-preview")
+    if render_localisations is not None:
+        if render_localisations == "":
+            tokens.append("--render-localisations")
+        else:
+            tokens.extend(["--render-localisations", render_localisations])
     if clobber:
         tokens.append("--clobber")
     if resume:
@@ -315,6 +337,7 @@ def _parse_dual_mode_args(
     resolved: Path | None,
     checkpoint: Path | None,
     leaf_name: str | None,
+    allow_dir_checkpoint: bool = False,
 ) -> tuple[bool, Path | None, tuple[str, ...]]:
     """Parse Option A dual-mode arguments for ``eval``, ``infer``, and ``export``.
 
@@ -330,9 +353,10 @@ def _parse_dual_mode_args(
     run_dir_token = split.positionals[0] if split.positionals else None
     resolved_ref: Path | None = None
     if run_dir_token is not None:
+        flag_hint = "-m <model>" if command_name == "infer" else "--checkpoint <ckpt>"
         resolved_ref = resolve_positional_run_ref(
             run_dir_token,
-            standalone_hint=f"sati {command_name} -c {run_dir_token} --checkpoint <ckpt>",
+            standalone_hint=f"sati {command_name} -c {run_dir_token} {flag_hint}",
         )
         if resolved is not None:
             raise RefusalError("positional [RUN_DIR] and --resolved are mutually exclusive")
@@ -351,12 +375,15 @@ def _parse_dual_mode_args(
             "--name applies only when augmenting an existing run directory ([RUN_DIR] or --resolved)"
         )
     if checkpoint is None:
+        model_hint = "-m/--model <path>" if command_name == "infer" else "--checkpoint <path>"
         raise RefusalError(
             f"{command_name} requires a run directory ([RUN_DIR] or --resolved) "
-            "or standalone --checkpoint <path>"
+            f"or standalone {model_hint}"
         )
-    if not checkpoint.is_file():
-        raise RefusalError(f"checkpoint does not exist: {checkpoint}")
+    exists = checkpoint.exists() if allow_dir_checkpoint else checkpoint.is_file()
+    if not exists:
+        label = "model" if command_name == "infer" else "checkpoint"
+        raise RefusalError(f"{label} does not exist: {checkpoint}")
     return False, None, split.overrides
 
 
@@ -394,13 +421,16 @@ def _resolve_config(*args: Any, **kwargs: Any) -> Any:
 
 def _apply_contract_to_mapping(
     mapping: Mapping[str, Any],
-    checkpoint: Path,
+    checkpoint: Path | None = None,
     *,
+    contract: InferenceContract | None = None,
     pin_geometry: bool = False,
 ) -> tuple[dict[str, Any], InferenceContract]:
     """Validate and apply a checkpoint inference contract onto a resolve mapping."""
     probe = _validate_probe(mapping)
-    contract = apply_inference_contract(probe, checkpoint, pin_geometry=pin_geometry)
+    verified = apply_inference_contract(
+        probe, checkpoint, contract=contract, pin_geometry=pin_geometry
+    )
     updated = deepcopy(dict(mapping))
     model_section = updated.setdefault("model", {})
     ultralytics_section = model_section.setdefault("ultralytics", {})
@@ -411,7 +441,444 @@ def _apply_contract_to_mapping(
     model_section["imgsz"] = probe.model.imgsz
     if pin_geometry:
         updated["slicing"] = probe.slicing.model_dump(mode="json")
-    return updated, contract
+    return updated, verified
+
+
+_NUMERIC_ARG_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
+_INFER_EXPORT_FORMATS = frozenset({"coco", "yolo"})
+_HYDRA_CONFIG_GROUPS = frozenset(
+    {
+        "augmentation",
+        "base",
+        "data",
+        "evaluation",
+        "model",
+        "prediction",
+        "recombination",
+        "rendering",
+        "slicing",
+        "sweep",
+        "training",
+    }
+)
+
+
+class _InferCommand(TyperCommand):
+    """Allow ``--render-localisations`` with an optional numeric ``PADDING`` argument."""
+
+    def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
+        normalized: list[str] = []
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok == "--render-localisations":
+                if i + 1 < len(args) and _NUMERIC_ARG_RE.match(args[i + 1]):
+                    normalized.append(f"--render-localisations={args[i + 1]}")
+                    i += 2
+                    continue
+                normalized.append("--render-localisations=")
+                i += 1
+                continue
+            normalized.append(tok)
+            i += 1
+        return super().parse_args(ctx, normalized)
+
+
+def _override_value_map(overrides: Sequence[str]) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for token in overrides:
+        body = token.lstrip("+~")
+        if "=" not in body:
+            continue
+        key, raw_val = body.split("=", 1)
+        key = key.strip()
+        if key:
+            values[key] = raw_val.strip()
+    return values
+
+
+def _parse_localisations_padding(raw: str) -> str | None:
+    stripped = raw.strip()
+    if stripped == "":
+        return None
+    if "." in stripped or "e" in stripped.lower():
+        try:
+            val = float(stripped)
+        except ValueError:
+            raise RefusalError(
+                f"invalid --render-localisations padding {raw!r}: expected non-negative int or float"
+            ) from None
+        if not math.isfinite(val) or val < 0.0:
+            raise RefusalError(
+                f"invalid --render-localisations padding {raw!r}: must be finite and >= 0"
+            )
+        text = repr(val)
+        return text if ("." in text or "e" in text.lower()) else f"{text}.0"
+    try:
+        ival = int(stripped)
+    except ValueError:
+        raise RefusalError(
+            f"invalid --render-localisations padding {raw!r}: expected non-negative int or float"
+        ) from None
+    if ival < 0:
+        raise RefusalError(
+            f"invalid --render-localisations padding {raw!r}: must be >= 0"
+        )
+    return str(ival)
+
+
+def _infer_shorthand_overrides(
+    user_overrides: Sequence[str],
+    *,
+    export: Sequence[str] | None,
+    render_preview: bool,
+    render_localisations: str | None,
+) -> tuple[str, ...]:
+    """Desugar ``--export``, ``--render-preview``, and ``--render-localisations`` into overrides."""
+    explicit = _override_value_map(user_overrides)
+    added: list[str] = []
+
+    if export:
+        formats: list[str] = []
+        for raw_entry in export:
+            for part in raw_entry.split(","):
+                fmt = part.strip().lower()
+                if not fmt:
+                    continue
+                if fmt not in _INFER_EXPORT_FORMATS:
+                    raise RefusalError(
+                        f"unknown --export format {part.strip()!r}; expected coco or yolo"
+                    )
+                if fmt not in formats:
+                    formats.append(fmt)
+        if not formats:
+            raise RefusalError("--export requires at least one format (coco or yolo)")
+        for fmt in formats:
+            key = f"infer_outputs.{fmt}.enabled"
+            if explicit.get(key, "").lower() == "false":
+                raise RefusalError(
+                    f"contradictory options: --export {fmt} conflicts with {key}=false"
+                )
+            added.append(f"{key}=true")
+
+    if render_preview:
+        for key in ("infer_outputs.artifacts.enabled", "rendering.enabled"):
+            if explicit.get(key, "").lower() == "false":
+                raise RefusalError(
+                    f"contradictory options: --render-preview conflicts with {key}=false"
+                )
+        added.extend(["infer_outputs.artifacts.enabled=true", "rendering.enabled=true"])
+
+    if render_localisations is not None:
+        key = "infer_outputs.localisations.enabled"
+        if explicit.get(key, "").lower() == "false":
+            raise RefusalError(
+                f"contradictory options: --render-localisations conflicts with {key}=false"
+            )
+        added.append(f"{key}=true")
+        pad_token = _parse_localisations_padding(render_localisations)
+        if pad_token is not None:
+            pad_key = "rendering.localisations.padding"
+            if pad_key in explicit and explicit[pad_key] != pad_token:
+                raise RefusalError(
+                    f"contradictory options: --render-localisations {pad_token} conflicts "
+                    f"with {pad_key}={explicit[pad_key]}"
+                )
+            added.append(f"{pad_key}={pad_token}")
+
+    return (*user_overrides, *added)
+
+
+def _validate_infer_output_path(
+    resolved_out: Path,
+    *,
+    input_path: Path,
+    composed: Mapping[str, Any],
+    clobber: bool,
+) -> bool:
+    """Validate ``infer --output`` before widening ``output_root`` containment."""
+    if resolved_out == Path(resolved_out.anchor):
+        raise RefusalError(
+            f"refusing unsafe --output directory {resolved_out}: cannot target filesystem root"
+        )
+    try:
+        home_dir: Path | None = Path.home().resolve()
+    except RuntimeError:
+        home_dir = None
+    if home_dir is not None and resolved_out == home_dir:
+        raise RefusalError(
+            f"refusing unsafe --output directory {resolved_out}: cannot target home directory"
+        )
+    cwd = Path.cwd().resolve()
+    if resolved_out == cwd or cwd.is_relative_to(resolved_out):
+        raise RefusalError(
+            f"refusing unsafe --output directory {resolved_out}: cannot target or contain "
+            f"the current working directory ({cwd})"
+        )
+    resolved_input = input_path.resolve()
+    if resolved_out == resolved_input or resolved_input.is_relative_to(resolved_out):
+        raise RefusalError(
+            f"refusing unsafe --output directory {resolved_out}: cannot target or contain "
+            f"--input ({resolved_input})"
+        )
+
+    probe = _validate_probe(composed)
+    root_dir = (
+        probe.output_root.resolve()
+        if probe.output_root.is_absolute()
+        else (cwd / probe.output_root).resolve()
+    )
+    inside_root = resolved_out.is_relative_to(root_dir) and resolved_out != root_dir
+    if not inside_root:
+        if clobber and resolved_out.exists() and resolved_out.is_dir() and any(
+            resolved_out.iterdir()
+        ):
+            looks_like_sati_output = (
+                (resolved_out / "manifest.json").is_file()
+                or (resolved_out / "results" / "predictions.parquet").is_file()
+            )
+            if not looks_like_sati_output:
+                raise RefusalError(
+                    f"refusing --clobber on non-empty directory outside output_root ({root_dir}): "
+                    f"{resolved_out} does not look like a prior SATI inference output "
+                    "(missing manifest.json or results/predictions.parquet)"
+                )
+        return True
+    return False
+
+
+def _load_lightweight_infer_yaml(config_path: Path) -> dict[str, Any] | None:
+    """Return parsed dict if ``config_path`` is a lightweight inference YAML (no Hydra root)."""
+    if not config_path.is_file():
+        return None
+    raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise RefusalError(f"config file must be a YAML mapping: {config_path}")
+    if "defaults" in raw:
+        return None
+    if "data" in raw and "training" in raw and "experiment" in raw:
+        return None
+    return raw
+
+
+def _deep_merge_infer_mapping(base: dict[str, Any], patch: Mapping[str, Any]) -> dict[str, Any]:
+    for key, val in patch.items():
+        if (
+            key == "level_policy"
+            and isinstance(val, Mapping)
+            and "kind" in val
+            and isinstance(base.get(key), Mapping)
+            and base[key].get("kind") != val.get("kind")
+        ):
+            base[key] = deepcopy(dict(val))
+        elif isinstance(val, Mapping) and isinstance(base.get(key), dict):
+            _deep_merge_infer_mapping(base[key], val)
+        else:
+            base[key] = deepcopy(val)
+    return base
+
+
+def _delete_dotted_key(mapping: dict[str, Any], dotted: str) -> None:
+    parts = dotted.split(".")
+    cur: Any = mapping
+    for part in parts[:-1]:
+        if not isinstance(cur, dict) or part not in cur:
+            return
+        cur = cur[part]
+    if isinstance(cur, dict):
+        cur.pop(parts[-1], None)
+
+
+def _apply_infer_cli_overrides(
+    mapping: dict[str, Any],
+    overrides: Sequence[str],
+    *,
+    extra_dirs: Sequence[Path],
+) -> None:
+    """Apply Hydra group and dotlist overrides onto a standalone inference mapping."""
+    if not overrides:
+        return
+    group_overrides: list[str] = []
+    dotlist_tokens: list[str] = []
+    deletions: list[str] = []
+    for token in overrides:
+        if token.startswith("~"):
+            deletions.append(token.lstrip("~").split("=", 1)[0].strip())
+            continue
+        stripped = token.lstrip("+")
+        key = stripped.split("=", 1)[0].strip()
+        if "." not in key and key.split("@", 1)[0].lstrip("/") in _HYDRA_CONFIG_GROUPS:
+            group_overrides.append(token)
+        else:
+            dotlist_tokens.append(stripped)
+
+    if group_overrides:
+        group_loaded = load_config(
+            "default",
+            None,
+            overrides=tuple(group_overrides),
+            extra_dirs=extra_dirs,
+            project=SATI_PROJECT,
+            command=INFER,
+        )
+        for token in group_overrides:
+            raw_key = token.lstrip("+").split("=", 1)[0].strip()
+            target_root = raw_key.split("@", 1)[-1].lstrip("/").split(".")[0]
+            if target_root in group_loaded.composed:
+                mapping[target_root] = deepcopy(group_loaded.composed[target_root])
+
+    for dotted in deletions:
+        _delete_dotted_key(mapping, dotted)
+
+    if dotlist_tokens:
+        parsed = OmegaConf.to_container(OmegaConf.from_dotlist(dotlist_tokens), resolve=False)
+        assert isinstance(parsed, dict)
+        _deep_merge_infer_mapping(mapping, parsed)
+
+
+def _compose_standalone_infer_mapping(
+    resolved_model: ResolvedInferenceModel,
+    *,
+    config: Path | None,
+    overrides: Sequence[str],
+    extra_dirs: Sequence[Path],
+) -> tuple[dict[str, Any], dict[str, Any], InferenceContract | None]:
+    """Compose standalone ``sati infer`` with 4-layer precedence.
+
+    1. Packaged defaults
+    2. Model contract (slicing, recombination, model) or external metadata
+    3. User ``-c`` YAML (full Hydra root OR lightweight inference-only YAML)
+    4. CLI overrides and shorthands
+    """
+    lightweight = _load_lightweight_infer_yaml(config) if config is not None else None
+    if config is not None and lightweight is None:
+        # Full Hydra experiment root.
+        loaded = load_config(
+            "file",
+            config,
+            overrides=tuple(overrides),
+            extra_dirs=extra_dirs,
+            project=SATI_PROJECT,
+            command=INFER,
+        )
+        check_authored_invariants(loaded.composed, INFER)
+        composed_for_bundle = deepcopy(loaded.composed)
+        if resolved_model.contract is not None:
+            resolve_mapping, contract = _apply_contract_to_mapping(
+                loaded.composed,
+                resolved_model.model_path,
+                contract=resolved_model.contract,
+            )
+            return composed_for_bundle, resolve_mapping, contract
+        resolve_mapping = deepcopy(loaded.composed)
+        return composed_for_bundle, resolve_mapping, None
+
+    # No -c, or lightweight inference YAML: build from packaged defaults + model baseline.
+    base_loaded = load_config(
+        "default",
+        None,
+        overrides=(),
+        extra_dirs=extra_dirs,
+        project=SATI_PROJECT,
+        command=INFER,
+    )
+    mapping = deepcopy(base_loaded.composed)
+    model_stem = sanitize_path_component(resolved_model.model_path.stem) or "infer"
+    mapping.setdefault("experiment", {})["name"] = model_stem
+
+    if resolved_model.contract is not None:
+        contract = resolved_model.contract
+        mapping["model"] = {
+            "ultralytics": {
+                "architecture": deepcopy(contract.model["architecture"]),
+                "weights": {"source": "none", "uri": None},
+            },
+            "num_classes": int(contract.model["num_classes"]),
+            "imgsz": int(contract.model["imgsz"]),
+        }
+        mapping["slicing"] = deepcopy(contract.slicing)
+        mapping["recombination"] = deepcopy(contract.recombination)
+    else:
+        mapping.setdefault("model", {})["num_classes"] = max(1, len(resolved_model.class_mapping))
+        if resolved_model.inferred_imgsz is not None:
+            mapping.setdefault("slicing", {})["nominal_slice_size"] = resolved_model.inferred_imgsz
+            mapping["model"]["imgsz"] = resolved_model.inferred_imgsz
+
+    override_keys = _override_keys(overrides)
+    yaml_touched_slice = False
+    yaml_touched_imgsz = False
+    if lightweight:
+        yaml_slicing = lightweight.get("slicing")
+        yaml_model = lightweight.get("model")
+        yaml_touched_slice = isinstance(yaml_slicing, Mapping) and "nominal_slice_size" in yaml_slicing
+        yaml_touched_imgsz = isinstance(yaml_model, Mapping) and "imgsz" in yaml_model
+        _deep_merge_infer_mapping(mapping, lightweight)
+
+    _apply_infer_cli_overrides(mapping, overrides, extra_dirs=extra_dirs)
+
+    # For external models, re-derive model.imgsz from nominal_slice_size when slice size changed
+    # without an explicit model.imgsz override.
+    cli_touched_slice = "slicing.nominal_slice_size" in override_keys or "slicing" in override_keys
+    cli_touched_imgsz = "model.imgsz" in override_keys
+    if (
+        resolved_model.contract is None
+        and (yaml_touched_slice or cli_touched_slice)
+        and not (yaml_touched_imgsz or cli_touched_imgsz)
+    ):
+        mapping.setdefault("model", {})["imgsz"] = None
+
+    composed_for_bundle = deepcopy(mapping)
+    if resolved_model.contract is not None:
+        resolve_mapping, verified_contract = _apply_contract_to_mapping(
+            mapping,
+            resolved_model.model_path,
+            contract=resolved_model.contract,
+        )
+        return composed_for_bundle, resolve_mapping, verified_contract
+    return composed_for_bundle, mapping, None
+
+
+def _record_infer_outputs(
+    run: Any,
+    results: Path,
+    *,
+    prefix: str = "",
+) -> dict[str, Path]:
+    from sati.render import artifacts_enabled, localisations_enabled
+
+    recorded: dict[str, Path] = {"results": results}
+    run.record_artifact(f"{prefix}results", results)
+    if (
+        artifacts_enabled(run.config, "infer")
+        and run.config.infer_outputs.artifacts.dir is not None
+    ):
+        run.record_artifact(f"{prefix}artifacts", run.config.infer_outputs.artifacts.dir)
+        recorded["artifacts"] = run.config.infer_outputs.artifacts.dir
+    if (
+        localisations_enabled(run.config, "infer")
+        and run.config.infer_outputs.localisations.dir is not None
+    ):
+        run.record_artifact(
+            f"{prefix}localisations", run.config.infer_outputs.localisations.dir
+        )
+        recorded["localisations"] = run.config.infer_outputs.localisations.dir
+    if (
+        run.config.infer_outputs.coco.enabled
+        and run.config.infer_outputs.coco.dir is not None
+    ):
+        coco_path = run.config.infer_outputs.coco.dir / "predictions.json"
+        run.record_artifact(f"{prefix}coco", coco_path)
+        recorded["coco"] = coco_path
+    if (
+        run.config.infer_outputs.yolo.enabled
+        and run.config.infer_outputs.yolo.dir is not None
+    ):
+        yolo_dir = run.config.infer_outputs.yolo.dir
+        run.record_artifact(f"{prefix}yolo", yolo_dir)
+        recorded["yolo"] = yolo_dir
+    return recorded
 
 
 def _complete_prepared_hashes(
@@ -1306,14 +1773,61 @@ def eval_cmd(
 
 
 @app.command(
-    "infer", context_settings=HYDRA_CONTEXT_SETTINGS, options_metavar="[OPTIONS] [RUN_DIR] [OVERRIDE]..."
+    "infer",
+    cls=_InferCommand,
+    context_settings=HYDRA_CONTEXT_SETTINGS,
+    options_metavar="[OPTIONS] [RUN_DIR] [OVERRIDE]...",
 )
 def infer(
     ctx: typer.Context,
-    input_path: Annotated[Path, typer.Option("--input", exists=True)],
+    input_path: Annotated[
+        Path,
+        typer.Option("-i", "--input", exists=True, help="Image file or directory of imagery."),
+    ],
     checkpoint: Annotated[
         Path | None,
-        typer.Option("--checkpoint", help="Canonical checkpoint (.pt); optional when augmenting a run."),
+        typer.Option(
+            "-m",
+            "--model",
+            "--checkpoint",
+            help=(
+                "SATI checkpoint (.pt), SATI export dir/artifact, or external Ultralytics model. "
+                "Optional when augmenting a run."
+            ),
+        ),
+    ] = None,
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "-o",
+            "--output",
+            help="Direct output directory for standalone inference.",
+        ),
+    ] = None,
+    export: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--export",
+            help="Export final predictions as coco and/or yolo (repeatable or comma-separated).",
+        ),
+    ] = None,
+    render_preview: Annotated[
+        bool,
+        typer.Option(
+            "--render-preview",
+            help="Render full-frame/pipeline detection overlays (requires the render extra).",
+        ),
+    ] = False,
+    render_localisations: Annotated[
+        str | None,
+        typer.Option(
+            "--render-localisations",
+            metavar="[PADDING]",
+            help=(
+                "Crop full-resolution ROI chips around final detections with optional padding "
+                "(int px or float fraction)."
+            ),
+        ),
     ] = None,
     name: Annotated[
         str | None,
@@ -1326,22 +1840,36 @@ def infer(
 ) -> None:
     """Run sliced inference over explicit ad-hoc imagery (augmenting [RUN_DIR] or standalone)."""
     from sati.infer import execute_infer
-    from sati.render import artifacts_enabled
+    from sati.manifests import read_metadata_sidecar
 
     with exit_on_refusal(prog="sati"):
         extra = tuple(config_dir or ())
-        augmenting, effective_resolved, overrides = _parse_dual_mode_args(
+        augmenting, effective_resolved, raw_overrides = _parse_dual_mode_args(
             ctx.args,
             command_name="infer",
             config=config,
             resolved=resolved,
             checkpoint=checkpoint,
             leaf_name=name,
+            allow_dir_checkpoint=True,
         )
+        overrides = _infer_shorthand_overrides(
+            raw_overrides,
+            export=export,
+            render_preview=render_preview,
+            render_localisations=render_localisations,
+        )
+        recorded: dict[str, Path]
         if augmenting:
+            if output is not None:
+                raise RefusalError(
+                    "--output applies only to standalone inference; augmenting mode writes under "
+                    "<run_dir>/infer/<name>/ (use --name)"
+                )
             assert effective_resolved is not None
             _, run_dir = prior_config_path(effective_resolved, "resolved.yaml")
             ckpt_path = _resolve_augment_checkpoint(run_dir, checkpoint)
+            resolved_model = resolve_inference_model(ckpt_path)
             leaf_slug = _validate_leaf_name(name or "infer")
             loaded = load_config(
                 "resolved",
@@ -1351,7 +1879,14 @@ def infer(
                 project=SATI_PROJECT,
                 command=INFER_AUGMENT,
             )
-            resolve_mapping, contract = _apply_contract_to_mapping(loaded.composed, ckpt_path)
+            if resolved_model.contract is not None:
+                resolve_mapping, contract = _apply_contract_to_mapping(
+                    loaded.composed,
+                    resolved_model.model_path,
+                    contract=resolved_model.contract,
+                )
+            else:
+                resolve_mapping, contract = deepcopy(loaded.composed), None
             infer_section = resolve_mapping.setdefault("infer_outputs", {})
             infer_section["dir"] = f"infer/{leaf_slug}"
             infer_section["dir_template"] = None
@@ -1363,7 +1898,6 @@ def infer(
                 replay=True,
                 overrides=loaded.overrides,
             )
-            class_mapping = {int(k): v for k, v in contract.class_mapping.items()}
             argv_text = _format_cli_argv(
                 "infer",
                 resolved=resolved,
@@ -1371,6 +1905,9 @@ def infer(
                 checkpoint=checkpoint,
                 name=name,
                 input_path=input_path,
+                export=export or (),
+                render_preview=render_preview,
+                render_localisations=render_localisations,
                 clobber=clobber,
                 extra_args=ctx.args,
             )
@@ -1383,87 +1920,109 @@ def infer(
             ) as run:
                 from sati.train import sweep_membership
 
-                emit_warnings(run.warnings)
-                _record_trained_preprocessing_hash(run, contract)
+                all_warnings = (
+                    (resolved_model.warning,) if resolved_model.warning else ()
+                ) + tuple(run.warnings)
+                emit_warnings(all_warnings)
+                if contract is not None:
+                    _record_trained_preprocessing_hash(run, contract)
                 sweep_id, sweep_hash = sweep_membership(run_dir)
                 results = execute_infer(
                     run.config,
-                    checkpoint=ckpt_path,
+                    checkpoint=resolved_model.model_path,
                     input_path=input_path,
-                    class_mapping=class_mapping,
+                    class_mapping=resolved_model.class_mapping,
                     contract=contract,
                     sweep_id=sweep_id,
                     sweep_hash=sweep_hash,
                 )
-                run.complete_hash("checkpoint_hash", inputs={"checkpoint": ckpt_path})
-                run.complete_hash("class_mapping_hash", inputs={"class_mapping": class_mapping})
-                run.record_artifact(f"infer/{leaf_slug}/results", results)
-                if (
-                    artifacts_enabled(run.config, "infer")
-                    and run.config.infer_outputs.artifacts.dir is not None
-                ):
-                    run.record_artifact(
-                        f"infer/{leaf_slug}/artifacts",
-                        run.config.infer_outputs.artifacts.dir,
+                if resolved_model.model_path.is_file():
+                    run.complete_hash(
+                        "checkpoint_hash", inputs={"checkpoint": resolved_model.model_path}
                     )
+                sidecar_classes = {
+                    int(k): v
+                    for k, v in read_metadata_sidecar(results.parent).class_mapping.items()
+                }
+                run.complete_hash("class_mapping_hash", inputs={"class_mapping": sidecar_classes})
+                recorded = _record_infer_outputs(run, results, prefix=f"infer/{leaf_slug}/")
         else:
             assert checkpoint is not None
-            ckpt_path = checkpoint.resolve()
-            source, ref = select_config_source(config=config, accepted=("default", "file"))
-            assert source is not None
-            loaded = load_config(
-                source,
-                ref,
+            resolved_model = resolve_inference_model(checkpoint)
+            composed_for_bundle, resolve_mapping, contract = _compose_standalone_infer_mapping(
+                resolved_model,
+                config=config,
                 overrides=overrides,
                 extra_dirs=extra,
-                project=SATI_PROJECT,
-                command=INFER,
             )
-            check_authored_invariants(loaded.composed, INFER)
-            resolve_mapping, contract = _apply_contract_to_mapping(loaded.composed, ckpt_path)
+            if output is not None:
+                resolved_out = output.resolve()
+                outside_root = _validate_infer_output_path(
+                    resolved_out,
+                    input_path=input_path,
+                    composed=resolve_mapping,
+                    clobber=clobber,
+                )
+                for target_mapping in (resolve_mapping, composed_for_bundle):
+                    infer_section = target_mapping.setdefault("infer_outputs", {})
+                    infer_section["dir"] = str(resolved_out)
+                    infer_section["dir_template"] = None
+                if outside_root:
+                    resolve_mapping["output_root"] = str(resolved_out.parent)
+
             res = _resolve_config(
                 resolve_mapping,
                 command=INFER,
                 project=SATI_PROJECT,
                 replay=False,
-                overrides=loaded.overrides,
+                overrides=overrides,
             )
-            class_mapping = {int(k): v for k, v in contract.class_mapping.items()}
             argv_text = _format_cli_argv(
                 "infer",
                 config=config,
                 config_dirs=extra,
                 checkpoint=checkpoint,
+                output=output,
                 input_path=input_path,
+                export=export or (),
+                render_preview=render_preview,
+                render_localisations=render_localisations,
                 clobber=clobber,
                 extra_args=ctx.args,
             )
             with open_run(
                 res,
-                composed=loaded.composed,
+                composed=composed_for_bundle,
                 project=SATI_PROJECT,
                 argv_text=argv_text,
                 clobber=clobber,
             ) as run:
-                emit_warnings(run.warnings)
-                _record_trained_preprocessing_hash(run, contract)
+                all_warnings = (
+                    (resolved_model.warning,) if resolved_model.warning else ()
+                ) + tuple(run.warnings)
+                emit_warnings(all_warnings)
+                if contract is not None:
+                    _record_trained_preprocessing_hash(run, contract)
                 results = execute_infer(
                     run.config,
-                    checkpoint=ckpt_path,
+                    checkpoint=resolved_model.model_path,
                     input_path=input_path,
-                    class_mapping=class_mapping,
+                    class_mapping=resolved_model.class_mapping,
                     contract=contract,
                 )
-                run.complete_hash("checkpoint_hash", inputs={"checkpoint": ckpt_path})
-                run.complete_hash("class_mapping_hash", inputs={"class_mapping": class_mapping})
-                run.record_artifact("results", results)
-                if (
-                    artifacts_enabled(run.config, "infer")
-                    and run.config.infer_outputs.artifacts.dir is not None
-                ):
-                    run.record_artifact("artifacts", run.config.infer_outputs.artifacts.dir)
+                if resolved_model.model_path.is_file():
+                    run.complete_hash(
+                        "checkpoint_hash", inputs={"checkpoint": resolved_model.model_path}
+                    )
+                sidecar_classes = {
+                    int(k): v
+                    for k, v in read_metadata_sidecar(results.parent).class_mapping.items()
+                }
+                run.complete_hash("class_mapping_hash", inputs={"class_mapping": sidecar_classes})
+                recorded = _record_infer_outputs(run, results)
 
-        console.print(f"results: {results}")
+        for label, path in recorded.items():
+            console.print(f"{label}: {path}")
 
 
 @app.command(

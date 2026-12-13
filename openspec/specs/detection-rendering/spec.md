@@ -73,19 +73,35 @@ that restyling an overlay leaves every behavioral hash unchanged.
 - **THEN** results and identities are unchanged from an enabled run
 
 ### Requirement: Rendering is an optional capability
-Rendering SHALL be an optional install. Preparation, training, evaluation, and
-inference without rendering SHALL succeed in an environment lacking the rendering
-dependencies, and requesting rendering without them SHALL fail with a
-configuration error naming the missing extra rather than an import failure at
-startup.
+Full-frame overlay rendering (`artifacts/`, enabled via `--render-preview` or
+`infer_outputs.artifacts.enabled=true`) SHALL default off and require the
+optional `sati[render]` extra, failing with a configuration error naming the
+missing extra only when explicitly enabled without it. Preparation, training,
+evaluation, and default inference SHALL succeed without `sati[render]`.
 
 #### Scenario: Rendering requested without the extra installed
-- **WHEN** rendering is enabled and the rendering dependencies are absent
+- **WHEN** overlay rendering is explicitly enabled and `sati[render]` is absent
 - **THEN** the command fails with a configuration error naming the required extra
 
 #### Scenario: Inference without rendering
-- **WHEN** rendering is disabled and the rendering dependencies are absent
+- **WHEN** inference runs with default settings and `sati[render]` is absent
 - **THEN** inference completes and writes results normally
+
+### Requirement: ROI localisation chips
+Inference SHALL support cropping full-resolution ROI chips around each
+`final_merge` detection into `localisations/<image-stem>/` (disabled by default;
+enabled via `--render-localisations [PADDING]` or
+`infer_outputs.localisations.enabled=true`) without requiring `sati[render]`.
+`rendering.localisations.padding` SHALL treat `0` as tight, positive `int` as
+pixels per side, and positive `float` as box-size fraction per side, clamped to
+frame bounds and excluded from all hashes.
+
+#### Scenario: Cropping padded ROI chips without the render extra
+- **WHEN** `sati infer` runs with `--render-localisations 0.2` (or integer pixel
+  padding) and `sati[render]` is absent
+- **THEN** padded full-resolution chips are written under
+  `localisations/<image-stem>/` numbered in reading order matching `det_id`, and
+  all compatibility and behavioral hashes remain unchanged
 
 ### Requirement: Style is delegated, structure is owned
 The system SHALL own artifact structure — which images exist, their layout, naming,

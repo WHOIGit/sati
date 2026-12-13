@@ -154,10 +154,13 @@ The entire v1 option set — anything not listed has no schema field:
 | `prediction.confidence_threshold` | float, `0.05` | inclusive input cutoff: backend `conf`, raw inputs to Stage 1, raw overlays; **hashed** for infer/eval and both merge scopes |
 | `prediction.iou` | float, `0.7` | per-slice NMS IoU inside the backend; **unhashed** (§4.7) |
 | `prediction.agnostic_nms` | bool, `false` | per-slice class-agnostic NMS; **unhashed** (§4.7) |
+| `prediction.batch` | int \| `null`, `null` | inference/eval slice batch size (falls back to `training.batch`); **unhashed** (`DIRECTIVE`) |
+| `prediction.device` | str \| `null`, `null` | inference/eval backend device (`null`/`auto` lets Ultralytics choose); **unhashed** (`DIRECTIVE`) |
 | `results.cache_slice_predictions` | bool, `false` | persist `slice_prediction` rows (§4.5) |
-| `rendering.enabled` | bool, `true` | global overlay switch; the per-command default is the `artifacts` output leaf (§9.1). **Unhashed** — the whole block is |
+| `rendering.enabled` | bool, `true` | global overlay switch; per-command `artifacts` leaf defaults `false` for both `infer` and `eval` (§9.1). **Unhashed** — the whole block is |
 | `rendering.kinds.*` | 5 bools, all `true` | which pipeline states to draw: `raw_level`, `level`, `raw_levels_stacked`, `levels_stacked`, `final` |
 | `rendering.style_config` | path \| `null` | coconut-crab render TOML; a **portable path**, excluded from hashing (§9.2) |
+| `rendering.localisations.*` | `padding` (int px or float fraction, `0`), `image_format` (`png`) | ROI chip cropping around `final_merge` detections under `infer_outputs.localisations` (disabled by default; core OpenCV only) |
 | `output_root` | path | parent for bare relative output templates |
 | `prepare_outputs.*` | dir/template and artifact leaves | reusable product envelope |
 | `training_outputs.*` | dir/template and backend/checkpoint/metric/figure leaves | training envelope |
@@ -672,21 +675,32 @@ sampling if eval shows scale confusion.)*
 
 ## 9. Inference (`sati.infer`)
 
-Input: explicit `--checkpoint` and `--input`. Model, class, target, and preprocessing
-defaults reconstruct from the embedded contract; config may change only recombination and
-result policy.
+Input: augmenting `[RUN_DIR]` or standalone `-m/--model` (`--checkpoint` alias), `-i/--input`,
+optional `-o/--output`, and optional `-c/--config` (full Hydra root or lightweight inference-only
+YAML). Canonical SATI checkpoints (`.pt`) and SATI exports (artifact or directory with
+`inference_config.yaml`) automatically supply their trained `model`, `class_mapping`, `slicing`,
+and `recombination` as the standalone baseline (while enforcing model-coupled slicing fields).
+External Ultralytics models lacking a SATI contract are accepted with an audible warning using
+model metadata (`names`, `imgsz`) when available plus SATI's default inference settings.
 
 Per frame: build the level stack in memory → emit nominal×nominal slices (same code path as
 `prepare`, §6.1, minus disk writes) → `predict` per slice → recombine (§6.2) → append
 `final_merge` (+ `frame_metadata`, + optional cached `slice_prediction`) rows to
-`results/predictions.parquet` → optionally export final boxes as COCO JSON and/or a YOLO
-prediction tree.
+`results/predictions.parquet` → optionally export final boxes as full-shape COCO JSON
+(`infer_outputs.coco`, `--export coco`, bare image filenames + scores) and/or a YOLO
+prediction tree (`infer_outputs.yolo`, `--export yolo`, 6-column labels with confidence +
+symlinked images + `data.yaml`).
 
-### 9.1 Detection overlays (`artifacts/`)
+### 9.1 Detection overlays (`artifacts/`) and ROI localisation chips (`localisations/`)
 
-Recombination is the research axis, so `infer` also renders a **visual trace of the
-two-stage pipeline** — one image per pipeline state, `2N + 3` files for an `N`-level
-stack, under `artifacts/<image-stem>/fullframes/`:
+SATI distinguishes **full-frame annotation overlays** (`artifacts/`, delegated to `coconut-crab`)
+from **cropped ROI localisation chips** (`localisations/`, core OpenCV only, no `[render]` extra).
+Both output leaves default to `enabled: false` so inference-only installs succeed without
+`sati[render]`.
+
+- **Preview overlays (`--render-preview` / `infer_outputs.artifacts.enabled=true`):** a **visual
+  trace of the two-stage pipeline** — one image per pipeline state, `2N + 3` files for an `N`-level
+  stack, under `artifacts/<image-stem>/fullframes/`:
 
 ```
    per level (level canvas)              stacked (full-res canvas)
@@ -710,14 +724,20 @@ full-res frame, so no artifact applies a scale factor to its geometry. Both stac
 images color by *contributing level* rather than by class; the per-level and final
 images color by class.
 
+- **ROI localisation chips (`--render-localisations [PADDING]` / `infer_outputs.localisations.enabled=true`):**
+  crops each `final_merge` detection from the full-resolution frame into
+  `localisations/<image-stem>/<det_id:04d>_<class>_<score:.2f>.png` using the same reading-order
+  `det_id` numbering as `final.jpg`. `rendering.localisations.padding` preserves `int` vs `float`:
+  `0` = tight crop, positive `int` = fixed pixels per side, positive `float` = fraction of box
+  width/height added to each side (clamped to frame bounds).
+
 Rendering is downstream observation only: it cannot change a detection, a metric, or
 a result row, and `rendering` is absent from every `_ACTIVE_BLOCKS` entry so an
-overlay never invalidates a result (§4.7). It is an optional install
-(`sati[render]`), on by default for `infer` and off for `eval`, which runs a whole
-split. Drawing is delegated to **coconut-crab** — SATI owns which images exist, their
-layout, canvas, and the confidence filter; coconut-crab owns colors, line weight,
-label templating, and encoding, configured through its own TOML at
-`rendering.style_config` (§9.2).
+overlay or chip never invalidates a result (§4.7). Preview overlay drawing is an
+optional install (`sati[render]`), delegated to **coconut-crab** — SATI owns which
+images exist, their layout, canvas, and the confidence filter; coconut-crab owns
+colors, line weight, label templating, and encoding, configured through its own TOML
+at `rendering.style_config` (§9.2).
 
 Per-slice overlays remain unimplemented; `artifacts/<image-stem>/slices/` is reserved
 for them so adding them later needs no move.

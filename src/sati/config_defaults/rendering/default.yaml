@@ -1,10 +1,12 @@
 # Detection overlays (infer-render-artifacts). Structure only -- SATI decides which
 # images exist; coconut-crab's own TOML decides how they look (D5).
 #
-# `enabled` here is the global switch. The per-command default is NOT set here: it
-# lives on the `artifacts` output leaf, which ships enabled for `infer` and disabled
-# for `eval` (D8), the same shape `figures` already uses. Rendering runs only when
-# both are on, so this file can stay command-agnostic.
+# `enabled` here is the global switch for full-frame overlays (`artifacts`). The
+# per-command default lives on the `artifacts` output leaf (disabled by default
+# for both `infer` and `eval`; enable with `--render-preview` or
+# `infer_outputs.artifacts.enabled=true`). ROI chips (`localisations`) are
+# enabled independently via `--render-localisations [PADDING]` or
+# `infer_outputs.localisations.enabled=true`.
 #
 # This block contributes to no hash. Changing anything in it -- including turning it
 # off -- leaves every identity and every result row untouched.
@@ -29,3 +31,10 @@ kinds:
 # `sati init`, edit `./configs/rendering/style.toml` and point this at it:
 #   rendering.style_config=./configs/rendering/style.toml
 style_config: null
+
+# ROI chip extraction around final full-resolution detections (no extra install needed).
+# `padding`: 0 = tight crop; positive int = fixed pixels per side; positive float =
+# fraction of box width/height added to each side.
+localisations:
+  padding: 0
+  image_format: png

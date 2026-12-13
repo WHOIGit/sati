@@ -9,8 +9,9 @@ remain type-driven with zero custom marker walkers.
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from honbu import (
     DERIVED,
@@ -32,7 +33,7 @@ from honbu import (
     validate_root_contract,
 )
 from honbu.sweeps import SweepBlock, SweepExecution, SweepOutputBlock
-from pydantic import Field, model_validator
+from pydantic import Field, StrictFloat, StrictInt, field_validator, model_validator
 
 from sati.config_schemas.recombination import (
     CrossLevelConfig,
@@ -255,9 +256,9 @@ class TrainingConfig(StrictModel):
 class PredictionConfig(StrictModel):
     """Per-slice detector policy, applied by the backend before recombination.
 
-    ``iou`` and ``agnostic_nms`` are the backend's own per-slice NMS: marked
-    ``DIRECTIVE``, so they are recorded in ``config/resolved.yaml`` and excluded
-    from every behavioral and compatibility hash (guarded by test).
+    ``iou``, ``agnostic_nms``, ``batch``, and ``device`` are marked ``DIRECTIVE``,
+    so they are recorded in ``config/resolved.yaml`` and excluded from every
+    behavioral and compatibility hash (guarded by test).
     ``confidence_threshold`` is the inclusive input cutoff: passed to the backend,
     applied to raw predictions before either fusion stage and to raw overlays,
     and hashed into infer/eval ``config_hash`` and both ``recombination_hash``
@@ -267,6 +268,8 @@ class PredictionConfig(StrictModel):
     confidence_threshold: float = Field(default=0.05, ge=0.0, le=1.0)
     iou: Annotated[float, DIRECTIVE] = Field(default=0.7, ge=0.0, le=1.0)
     agnostic_nms: Annotated[bool, DIRECTIVE] = False
+    batch: Annotated[int | None, DIRECTIVE] = Field(default=None, ge=1)
+    device: Annotated[str | None, DIRECTIVE] = None
 
 
 class EvaluationConfig(StrictModel):
@@ -353,8 +356,38 @@ class RenderKindsConfig(StrictModel):
     final: bool = True
 
 
+class LocalisationsRenderConfig(StrictModel):
+    """ROI chip extraction around final full-resolution detections.
+
+    ``padding`` preserves ``int`` vs ``float``:
+    - ``0`` / ``0.0``: tight crop around the detection box.
+    - positive ``int``: fixed pixels added to each side.
+    - positive ``float``: fractional padding of box width/height added to each side.
+    """
+
+    padding: StrictInt | StrictFloat = 0
+    image_format: Literal["png", "jpeg"] = "png"
+
+    @field_validator("padding", mode="before")
+    @classmethod
+    def _validate_padding(cls, value: Any) -> int | float:
+        if isinstance(value, bool):
+            raise ValueError(
+                "rendering.localisations.padding must be a non-negative int or float, not bool"
+            )
+        if isinstance(value, int):
+            if value < 0:
+                raise ValueError("rendering.localisations.padding must be >= 0")
+            return value
+        if isinstance(value, float):
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError("rendering.localisations.padding must be a finite number >= 0")
+            return value
+        raise ValueError("rendering.localisations.padding must be a non-negative int or float")
+
+
 class RenderingConfig(StrictModel):
-    """Detection overlays: which images exist, not how they look (D5).
+    """Detection overlays and ROI chips: which images exist, not how overlays look (D5).
 
     Deliberately **not hashed** (marked ``DIRECTIVE`` on :class:`RootConfig` and
     absent from every ``ACTIVE_BLOCKS`` entry): rendering is downstream
@@ -364,6 +397,7 @@ class RenderingConfig(StrictModel):
     enabled: bool = True
     kinds: RenderKindsConfig = Field(default_factory=RenderKindsConfig)
     style_config: PortablePath | None = None
+    localisations: LocalisationsRenderConfig = Field(default_factory=LocalisationsRenderConfig)
 
 
 class PrepareOutputsConfig(OutputBlock):
@@ -406,7 +440,16 @@ class InferOutputsConfig(OutputBlock):
         default_factory=lambda: OutputLeaf(enabled=False, dir=Path("figures"))
     )
     artifacts: OutputLeaf = Field(
-        default_factory=lambda: OutputLeaf(enabled=True, dir=Path("artifacts"))
+        default_factory=lambda: OutputLeaf(enabled=False, dir=Path("artifacts"))
+    )
+    localisations: OutputLeaf = Field(
+        default_factory=lambda: OutputLeaf(enabled=False, dir=Path("localisations"))
+    )
+    coco: OutputLeaf = Field(
+        default_factory=lambda: OutputLeaf(enabled=False, dir=Path("exports/coco"))
+    )
+    yolo: OutputLeaf = Field(
+        default_factory=lambda: OutputLeaf(enabled=False, dir=Path("exports/yolo"))
     )
 
 

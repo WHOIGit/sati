@@ -32,11 +32,14 @@ a result.
 from __future__ import annotations
 
 import json
+import math
+import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Sequence
 
+import cv2
 import numpy as np
 
 from sati.config_schemas import RootConfig
@@ -392,11 +395,96 @@ def render_artifact(artifact: Artifact, out_path: Path, style_config: Path | Non
 
 
 def artifacts_enabled(cfg: RootConfig, command: str = "infer") -> bool:
-    """Both gates: the global switch and the per-command output leaf (D8)."""
+    """Both gates for full-frame overlays: global switch and per-command leaf (D8)."""
     if not cfg.rendering.enabled:
         return False
     leaf = getattr(cfg.output_for(command), "artifacts", None)
     return bool(leaf is not None and leaf.enabled and leaf.dir is not None)
+
+
+def localisations_enabled(cfg: RootConfig, command: str = "infer") -> bool:
+    """Gate for ROI localisation chip extraction (independent of coconut-crab)."""
+    leaf = getattr(cfg.output_for(command), "localisations", None)
+    return bool(leaf is not None and leaf.enabled and leaf.dir is not None)
+
+
+_UNSAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _safe_label_slug(name: str) -> str:
+    slug = _UNSAFE_FILENAME_CHARS.sub("_", name.strip()).strip("_")
+    return slug or "object"
+
+
+def padded_crop_box(
+    bbox_xyxy: Box,
+    frame_wh: tuple[int, int],
+    padding: int | float = 0,
+) -> tuple[int, int, int, int] | None:
+    """Compute integer half-open crop bounds ``[x1, y1, x2, y2)`` clamped to the frame.
+
+    ``padding`` preserves ``int`` vs ``float``:
+    - ``0`` / ``0.0``: tight crop around the detection box.
+    - positive ``int``: fixed pixels added to each side.
+    - positive ``float``: fraction of box width/height added to each side.
+    """
+    frame_w, frame_h = frame_wh
+    x1, y1, x2, y2 = bbox_xyxy
+    box_w = max(0.0, x2 - x1)
+    box_h = max(0.0, y2 - y1)
+    if isinstance(padding, int) and not isinstance(padding, bool):
+        pad_x = float(padding)
+        pad_y = float(padding)
+    else:
+        pad_x = float(padding) * box_w
+        pad_y = float(padding) * box_h
+    cx1 = max(0, math.floor(x1 - pad_x))
+    cy1 = max(0, math.floor(y1 - pad_y))
+    cx2 = min(frame_w, math.ceil(x2 + pad_x))
+    cy2 = min(frame_h, math.ceil(y2 + pad_y))
+    if cx2 <= cx1 or cy2 <= cy1:
+        return None
+    return (cx1, cy1, cx2, cy2)
+
+
+def render_localisations(
+    inference: "FrameInference",
+    pixels: np.ndarray,
+    *,
+    cfg: RootConfig,
+    class_names: dict[int, str],
+    localisations_dir: Path,
+) -> list[Path]:
+    """Crop full-resolution ROI chips around each ``final_merge`` detection.
+
+    Uses the same reading-order ``det_id`` numbering as :func:`coco_document` so
+    chip filenames correspond directly to numbered boxes on ``final.jpg``.
+    Requires only OpenCV (core dependency), not ``sati[render]``.
+    """
+    detections = inference.final_detections
+    if not detections:
+        return []
+    frame_h, frame_w = pixels.shape[:2]
+    det_ids = reading_order_ids([det.bbox_fullres_xyxy for det in detections])
+    loc_cfg = cfg.rendering.localisations
+    ext = "png" if loc_cfg.image_format == "png" else "jpg"
+    destination = localisations_dir / inference.fullframe_id
+    destination.mkdir(parents=True, exist_ok=True)
+
+    written: list[Path] = []
+    for det, det_id in sorted(zip(detections, det_ids, strict=True), key=lambda pair: pair[1]):
+        crop_bounds = padded_crop_box(det.bbox_fullres_xyxy, (frame_w, frame_h), loc_cfg.padding)
+        if crop_bounds is None:
+            continue
+        cx1, cy1, cx2, cy2 = crop_bounds
+        chip_rgb = pixels[cy1:cy2, cx1:cx2]
+        chip_bgr = cv2.cvtColor(chip_rgb, cv2.COLOR_RGB2BGR)
+        label = _safe_label_slug(class_name(det.class_id, class_names))
+        out_path = destination / f"{det_id:04d}_{label}_{det.score:.2f}.{ext}"
+        if not cv2.imwrite(str(out_path), chip_bgr):
+            raise RenderError(f"failed to write localisation chip: {out_path}")
+        written.append(out_path)
+    return written
 
 
 def render_frame(

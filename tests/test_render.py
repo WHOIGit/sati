@@ -346,7 +346,7 @@ def test_rendering_block_is_not_in_the_active_projection(tmp_path):
 
 
 def test_rendering_disabled_changes_no_detection(tmp_path):
-    on = _cfg(tmp_path / "on")
+    on = _cfg(tmp_path / "on", ["infer_outputs.artifacts.enabled=true"])
     off = _cfg(tmp_path / "off", ["rendering.enabled=false"])
     assert artifacts_enabled(on, "infer") and not artifacts_enabled(off, "infer")
     first, _ = _inference(on)
@@ -358,22 +358,118 @@ def test_rendering_disabled_changes_no_detection(tmp_path):
 # --- the per-command default (D8) ------------------------------------------
 
 
-def test_overlays_default_on_for_infer_and_off_for_eval(tmp_path):
+def test_overlays_and_localisations_default_off_for_infer_and_eval(tmp_path):
     from sati.config_schemas import EvalOutputsConfig, InferOutputsConfig
+    from sati.render import localisations_enabled
 
-    # The per-command default lives on the output leaf, the same shape `figures`
-    # already uses, so it is a property of the schema rather than of composition.
-    assert InferOutputsConfig().artifacts.enabled is True
+    # The per-command default lives on the output leaves so inference-only installs
+    # without the optional [render] extra succeed out of the box.
+    assert InferOutputsConfig().artifacts.enabled is False
+    assert InferOutputsConfig().localisations.enabled is False
+    assert InferOutputsConfig().coco.enabled is False
+    assert InferOutputsConfig().yolo.enabled is False
     assert EvalOutputsConfig().artifacts.enabled is False
 
     infer_cfg = _cfg(tmp_path)
-    assert infer_cfg.infer_outputs.artifacts.enabled is True
-    assert artifacts_enabled(infer_cfg, "infer") is True
-    # `rendering.enabled` stays true for eval; the leaf is what holds it back, so
-    # eval can opt in without touching the rendering block at all
+    assert infer_cfg.infer_outputs.artifacts.enabled is False
+    assert artifacts_enabled(infer_cfg, "infer") is False
+    assert localisations_enabled(infer_cfg, "infer") is False
+    # `rendering.enabled` stays true so enabling the leaf activates overlays directly.
     assert infer_cfg.rendering.enabled is True
     infer_cfg.eval_outputs.artifacts.dir = tmp_path / "eval-artifacts"
     assert artifacts_enabled(infer_cfg, "eval") is False
+
+    enabled_cfg = _cfg(
+        tmp_path / "enabled",
+        ["infer_outputs.artifacts.enabled=true", "infer_outputs.localisations.enabled=true"],
+    )
+    assert artifacts_enabled(enabled_cfg, "infer") is True
+    assert localisations_enabled(enabled_cfg, "infer") is True
+
+
+def test_padded_crop_box_int_px_vs_float_fraction_and_clamping():
+    from sati.render import padded_crop_box
+
+    box = (50.0, 40.0, 90.0, 60.0)  # w=40, h=20
+    assert padded_crop_box(box, (200, 100), 0) == (50, 40, 90, 60)
+    assert padded_crop_box(box, (200, 100), 0.0) == (50, 40, 90, 60)
+    # int -> fixed pixels per side
+    assert padded_crop_box(box, (200, 100), 10) == (40, 30, 100, 70)
+    assert padded_crop_box(box, (200, 100), 1) == (49, 39, 91, 61)
+    # float -> fractional padding of box width/height per side (1.0 != int 1)
+    assert padded_crop_box(box, (200, 100), 0.25) == (40, 35, 100, 65)
+    assert padded_crop_box(box, (200, 100), 1.0) == (10, 20, 130, 80)
+    # clamped to frame bounds
+    assert padded_crop_box(box, (100, 70), 80) == (0, 0, 100, 70)
+
+
+def test_render_localisations_writes_chips_without_coconut_crab(tmp_path, monkeypatch):
+    """ROI localisation chips need only OpenCV, never coconut-crab."""
+    import builtins
+    import cv2
+
+    from sati.render import padded_crop_box, render_localisations
+
+    real_import = builtins.__import__
+
+    def refuse(name, *args, **kwargs):
+        if name.startswith("coconut_crab"):
+            raise ImportError("simulated missing extra")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", refuse)
+    cfg = _cfg(
+        tmp_path,
+        [
+            "rendering.enabled=false",
+            "infer_outputs.localisations.enabled=true",
+            "rendering.localisations.padding=5",
+        ],
+    )
+    inference, pixels = _inference(cfg)
+    assert inference.final_detections
+    chips_dir = tmp_path / "localisations"
+    written = render_localisations(
+        inference,
+        pixels,
+        cfg=cfg,
+        class_names=CLASS_NAMES,
+        localisations_dir=chips_dir,
+    )
+    assert len(written) == len(inference.final_detections)
+    assert all(p.is_file() and p.suffix == ".png" for p in written)
+    assert written[0].parent == chips_dir / inference.fullframe_id
+    assert written[0].name.startswith("0001_")
+    # Verify exact crop dimensions match padded_crop_box
+    first_det = min(
+        inference.final_detections,
+        key=lambda d: (round(d.bbox_fullres_xyxy[1]), round(d.bbox_fullres_xyxy[0])),
+    )
+    cx1, cy1, cx2, cy2 = padded_crop_box(first_det.bbox_fullres_xyxy, (300, 200), 5)
+    img = cv2.imread(str(written[0]))
+    assert img is not None
+    assert img.shape[:2] == (cy2 - cy1, cx2 - cx1)
+
+
+def test_localisations_and_export_leaves_move_no_hash(tmp_path):
+    base = _cfg(tmp_path / "a")
+    changed = _cfg(
+        tmp_path / "b",
+        [
+            "infer_outputs.coco.enabled=true",
+            "infer_outputs.yolo.enabled=true",
+            "infer_outputs.localisations.enabled=true",
+            "infer_outputs.artifacts.enabled=true",
+            "rendering.localisations.padding=0.25",
+            "rendering.localisations.image_format=jpeg",
+        ],
+    )
+    assert changed.rendering.localisations.padding == 0.25
+    assert isinstance(changed.rendering.localisations.padding, float)
+    assert config_hash(base, "infer") == config_hash(changed, "infer")
+    assert preprocessing_hash(base.slicing) == preprocessing_hash(changed.slicing)
+    for scope in ("level_merge", "final_merge"):
+        assert recombination_hash(base, scope) == recombination_hash(changed, scope)
 
 
 # --- the optional extra (1.3, D7) ------------------------------------------

@@ -93,6 +93,7 @@ class Backend(Protocol):
         confidence_threshold: float,
         iou: float,
         agnostic_nms: bool,
+        device: str | None = None,
     ) -> list[list[SliceDetection]]:
         """Per input slice, detections in emitted-slice pixels.
 
@@ -495,6 +496,23 @@ class UltralyticsBackend:
     def load(self, model_ref: Path | str) -> None:
         self._model = self._yolo(str(model_ref))
 
+    def class_names(self) -> dict[int, str]:
+        """Return loaded model's class-index → name map when available."""
+        if self._model is None:
+            return {}
+        raw = getattr(self._model, "names", None)
+        if isinstance(raw, Mapping):
+            out: dict[int, str] = {}
+            for k, v in raw.items():
+                try:
+                    out[int(k)] = str(v)
+                except (TypeError, ValueError):
+                    continue
+            return dict(sorted(out.items()))
+        if isinstance(raw, (list, tuple)):
+            return {i: str(v) for i, v in enumerate(raw)}
+        return {}
+
     def export(self, checkpoint: Path | str, *, fmt: str, imgsz: int) -> Path:
         # v1's all-square-slices rule pays off here: one fixed input shape, so
         # ONNX/TensorRT static shapes just work (§10)
@@ -509,19 +527,22 @@ class UltralyticsBackend:
         confidence_threshold: float,
         iou: float,
         agnostic_nms: bool,
+        device: str | None = None,
     ) -> list[list[SliceDetection]]:
         if self._model is None:
             raise RuntimeError("call load() before predict()")
         # ultralytics treats raw ndarrays as BGR (cv2 convention); SATI is RGB
         bgr = [cv2.cvtColor(s, cv2.COLOR_RGB2BGR) for s in slices]
-        results = self._model.predict(
-            bgr,
-            imgsz=imgsz,
-            conf=confidence_threshold,
-            iou=iou,
-            agnostic_nms=agnostic_nms,
-            verbose=False,
-        )
+        kwargs: dict[str, Any] = {
+            "imgsz": imgsz,
+            "conf": confidence_threshold,
+            "iou": iou,
+            "agnostic_nms": agnostic_nms,
+            "verbose": False,
+        }
+        if device is not None and device != "auto":
+            kwargs["device"] = device
+        results = self._model.predict(bgr, **kwargs)
         out: list[list[SliceDetection]] = []
         for result in results:
             boxes = result.boxes

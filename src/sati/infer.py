@@ -13,12 +13,15 @@ after its rows, and feeding nothing back into them.
 
 from __future__ import annotations
 
+import json
 import warnings
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import yaml
 
 from sati.backends import Backend, UltralyticsBackend
 from sati.config_schemas import CommandName, RootConfig
@@ -34,6 +37,8 @@ from sati.hashing import (
     config_hash_full_source,
     model_config_hash,
     model_config_hash_full_source,
+    model_hash,
+    model_hash_full_source,
     preprocessing_hash,
     preprocessing_hash_full_source,
     recombination_hash,
@@ -52,7 +57,12 @@ from sati.manifests import (
     write_metadata_sidecar,
 )
 from sati.materialize import LevelPyramid, build_level_pyramid, emit_slice
-from sati.render import artifacts_enabled, render_frame
+from sati.render import (
+    artifacts_enabled,
+    localisations_enabled,
+    render_frame,
+    render_localisations,
+)
 from sati.recombination import (
     ALGORITHM_NAME,
     FinalDetection,
@@ -98,6 +108,20 @@ class RunHashes:
     effective_preprocessing_hash: str | None = None
 
 
+def _model_artifact_hash(path: Path) -> str:
+    return model_hash(path) if path.is_dir() else checkpoint_hash(path)
+
+
+def _model_artifact_hash_entry(path: Path) -> HashWithSource:
+    if path.is_dir():
+        return HashWithSource(value=model_hash(path), source=model_hash_full_source(path))
+    digest = checkpoint_hash(path)
+    return HashWithSource(
+        value=digest,
+        source={"version": CHECKPOINT_HASH_VERSION, "byte_hash": digest},
+    )
+
+
 def run_hashes_for(
     cfg: RootConfig,
     *,
@@ -116,7 +140,7 @@ def run_hashes_for(
     return RunHashes(
         config_hash=config_hash(cfg, command),
         model_config_hash=model_config_hash(cfg.model),
-        checkpoint_hash=checkpoint_hash(checkpoint) if checkpoint else None,
+        checkpoint_hash=_model_artifact_hash(checkpoint) if checkpoint else None,
         dataset_hash=dataset_hash_value,
         prepared_dataset_hash=prepared_dataset_hash_value,
         target_schema_hash=target_schema_hash(cfg),
@@ -205,18 +229,24 @@ def infer_frame(
     pyramid = build_level_pyramid(pixels, plan.levels)
 
     predictions: list[SlicePrediction] = []
-    batch = max(1, cfg.training.batch)
+    batch = max(
+        1,
+        cfg.prediction.batch if cfg.prediction.batch is not None else cfg.training.batch,
+    )
+    predict_device = cfg.prediction.device
     specs = list(plan.slices)
     for start in range(0, len(specs), batch):
         chunk = specs[start : start + batch]
         emitted = [emit_slice(s, pyramid) for s in chunk]
-        per_slice = backend.predict(
-            emitted,
-            imgsz=cfg.model.imgsz,
-            confidence_threshold=cfg.prediction.confidence_threshold,
-            iou=cfg.prediction.iou,
-            agnostic_nms=cfg.prediction.agnostic_nms,
-        )
+        predict_kwargs: dict[str, Any] = {
+            "imgsz": cfg.model.imgsz,
+            "confidence_threshold": cfg.prediction.confidence_threshold,
+            "iou": cfg.prediction.iou,
+            "agnostic_nms": cfg.prediction.agnostic_nms,
+        }
+        if predict_device is not None and predict_device != "auto":
+            predict_kwargs["device"] = predict_device
+        per_slice = backend.predict(emitted, **predict_kwargs)
         if len(per_slice) != len(chunk):
             raise ValueError(
                 f"backend.predict returned {len(per_slice)} result(s) for a batch of {len(chunk)} slice(s)"
@@ -369,6 +399,159 @@ def _reject_stem_collisions(images: list[Path]) -> None:
             )
 
 
+_SPLIT_TO_YOLO_KEY = {"training": "train", "validation": "val", "holdout": "test"}
+
+
+def _normalized_class_mapping(
+    class_mapping: Mapping[int, str] | Mapping[str, str] | None,
+    observed_class_ids: Sequence[int],
+) -> dict[int, str]:
+    out: dict[int, str] = {}
+    if class_mapping:
+        for k, v in class_mapping.items():
+            out[int(k)] = str(v)
+    for cid in sorted(set(observed_class_ids)):
+        if cid not in out:
+            out[cid] = f"class-{cid}"
+    return out
+
+
+def export_predictions_coco(
+    rows: Sequence[Mapping[str, Any]],
+    class_mapping: Mapping[int, str] | Mapping[str, str] | None,
+    out_dir: Path,
+) -> Path:
+    """Export full-resolution ``final_merge`` predictions as full-shape COCO JSON.
+
+    Reads only ``frame_metadata`` and ``final_merge`` rows. Image ``file_name``
+    entries store bare filenames without directory paths (e.g. ``slide.png``),
+    and zero-detection frames remain included in ``images``.
+    """
+    frames = [row for row in rows if row.get("record_type") == "frame_metadata"]
+    finals = [row for row in rows if row.get("record_type") == "final_merge"]
+    classes = _normalized_class_mapping(
+        class_mapping, [int(row["class_id"]) for row in finals]
+    )
+
+    frame_to_image_id: dict[str, int] = {}
+    images: list[dict[str, Any]] = []
+    for image_id, frame in enumerate(frames, start=1):
+        fid = str(frame["fullframe_id"])
+        frame_to_image_id[fid] = image_id
+        source_uri = frame.get("source_uri")
+        file_name = Path(str(source_uri)).name if source_uri else f"{fid}.png"
+        width, height = int(frame["fullres_wh"][0]), int(frame["fullres_wh"][1])
+        images.append(
+            {
+                "id": image_id,
+                "file_name": file_name,
+                "width": width,
+                "height": height,
+            }
+        )
+
+    annotations: list[dict[str, Any]] = []
+    for ann_id, det in enumerate(finals, start=1):
+        fid = str(det["fullframe_id"])
+        if fid not in frame_to_image_id:
+            continue
+        x1, y1, x2, y2 = (float(v) for v in det["bbox_fullres_xyxy"])
+        bw = max(0.0, x2 - x1)
+        bh = max(0.0, y2 - y1)
+        ann: dict[str, Any] = {
+            "id": ann_id,
+            "image_id": frame_to_image_id[fid],
+            "category_id": int(det["class_id"]),
+            "bbox": [x1, y1, bw, bh],
+            "area": bw * bh,
+            "iscrowd": 0,
+        }
+        if det.get("score") is not None:
+            ann["score"] = float(det["score"])
+        annotations.append(ann)
+
+    categories = [{"id": cid, "name": name} for cid, name in classes.items()]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / "predictions.json"
+    path.write_text(
+        json.dumps(
+            {"images": images, "annotations": annotations, "categories": categories},
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def export_predictions_yolo(
+    rows: Sequence[Mapping[str, Any]],
+    class_mapping: Mapping[int, str] | Mapping[str, str] | None,
+    out_dir: Path,
+) -> Path:
+    """Export full-resolution ``final_merge`` predictions as a YOLO tree.
+
+    Writes symlinked images, 6-column normalized labels
+    (``class_id cx cy w h conf``; 5-column when confidence is absent; empty
+    ``.txt`` for zero-detection frames), and ``data.yaml``.
+    """
+    frames = [row for row in rows if row.get("record_type") == "frame_metadata"]
+    finals = [row for row in rows if row.get("record_type") == "final_merge"]
+    classes = _normalized_class_mapping(
+        class_mapping, [int(row["class_id"]) for row in finals]
+    )
+
+    dets_by_frame: dict[str, list[Mapping[str, Any]]] = {}
+    for det in finals:
+        dets_by_frame.setdefault(str(det["fullframe_id"]), []).append(det)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    splits_present: set[str] = set()
+    for frame in frames:
+        fid = str(frame["fullframe_id"])
+        split = str(frame.get("dataset_split") or "holdout")
+        splits_present.add(split)
+        images_dir = out_dir / "images" / split
+        labels_dir = out_dir / "labels" / split
+        images_dir.mkdir(parents=True, exist_ok=True)
+        labels_dir.mkdir(parents=True, exist_ok=True)
+
+        source_uri = frame.get("source_uri")
+        if source_uri:
+            source = Path(str(source_uri))
+            if source.exists():
+                link = images_dir / f"{fid}{source.suffix}"
+                if link.is_symlink() or link.exists():
+                    link.unlink()
+                link.symlink_to(source.resolve())
+
+        width = float(frame["fullres_wh"][0])
+        height = float(frame["fullres_wh"][1])
+        lines: list[str] = []
+        for det in dets_by_frame.get(fid, []):
+            x1, y1, x2, y2 = (float(v) for v in det["bbox_fullres_xyxy"])
+            cx = min(1.0, max(0.0, (x1 + x2) / 2.0 / width))
+            cy = min(1.0, max(0.0, (y1 + y2) / 2.0 / height))
+            bw = min(1.0, max(0.0, (x2 - x1) / width))
+            bh = min(1.0, max(0.0, (y2 - y1) / height))
+            line = f"{int(det['class_id'])} {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}"
+            if det.get("score") is not None:
+                line = f"{line} {float(det['score']):.6f}"
+            lines.append(line)
+        (labels_dir / f"{fid}.txt").write_text(
+            "\n".join(lines) + ("\n" if lines else ""),
+            encoding="utf-8",
+        )
+
+    spec: dict[str, Any] = {"path": str(out_dir)}
+    for split in ("training", "validation", "holdout"):
+        if split in splits_present:
+            spec[_SPLIT_TO_YOLO_KEY[split]] = f"images/{split}"
+    spec["names"] = {cid: name for cid, name in classes.items()}
+    (out_dir / "data.yaml").write_text(yaml.safe_dump(spec, sort_keys=False), encoding="utf-8")
+    return out_dir
+
+
 def execute_infer(
     cfg: RootConfig,
     *,
@@ -380,9 +563,15 @@ def execute_infer(
     sweep_id: str | None = None,
     sweep_hash: str | None = None,
 ) -> Path:
-    """Sliced inference over explicit ad-hoc imagery and checkpoint inputs."""
+    """Sliced inference over explicit ad-hoc imagery and model/checkpoint inputs."""
     backend = backend or UltralyticsBackend()
     backend.load(checkpoint)
+    resolved_classes = dict(class_mapping) if class_mapping else {}
+    if not resolved_classes and hasattr(backend, "class_names"):
+        try:
+            resolved_classes = dict(backend.class_names())  # type: ignore[attr-defined]
+        except Exception:
+            resolved_classes = {}
     trained = trained_preprocessing_of(contract)
     divergence = warn_on_pyramid_divergence(cfg, contract)
     eff_sweep_id = sweep_id if sweep_id is not None else (contract.sweep_id if contract else None)
@@ -392,12 +581,14 @@ def execute_infer(
     hashes = run_hashes_for(
         cfg,
         checkpoint=checkpoint,
-        class_mapping=class_mapping or {},
+        class_mapping=resolved_classes,
         trained_preprocessing_hash=trained.value if trained else None,
     )
 
-    render = artifacts_enabled(cfg, "infer")
+    render_overlays = artifacts_enabled(cfg, "infer")
     artifacts_dir = cfg.infer_outputs.artifacts.dir
+    render_chips = localisations_enabled(cfg, "infer")
+    localisations_dir = cfg.infer_outputs.localisations.dir
 
     rows: list[dict] = []
     for image_path in _discover_images(input_path):
@@ -417,14 +608,22 @@ def execute_infer(
         )
         # After recombination, from in-memory state. Rendering feeds nothing
         # downstream, so a frame's rows are already final at this point.
-        if render and artifacts_dir is not None:
+        if render_overlays and artifacts_dir is not None:
             render_frame(
                 inference,
                 pixels,
                 cfg=cfg,
-                class_names=class_mapping or {},
+                class_names=resolved_classes,
                 artifacts_dir=artifacts_dir,
                 pyramid=inference.pyramid,
+            )
+        if render_chips and localisations_dir is not None:
+            render_localisations(
+                inference,
+                pixels,
+                cfg=cfg,
+                class_names=resolved_classes,
+                localisations_dir=localisations_dir,
             )
 
     if cfg.infer_outputs.results.dir is None:
@@ -433,13 +632,17 @@ def execute_infer(
     write_manifest(build_table(VALIDATION_RESULTS_SCHEMA, rows), out)
     write_results_sidecar(
         cfg,
-        class_mapping=class_mapping or {},
+        class_mapping=resolved_classes,
         checkpoint=checkpoint,
         directory=out.parent,
         trained_preprocessing=trained,
         sweep_id=eff_sweep_id,
         sweep_hash=eff_sweep_hash,
     )
+    if cfg.infer_outputs.coco.enabled and cfg.infer_outputs.coco.dir is not None:
+        export_predictions_coco(rows, resolved_classes, cfg.infer_outputs.coco.dir)
+    if cfg.infer_outputs.yolo.enabled and cfg.infer_outputs.yolo.dir is not None:
+        export_predictions_yolo(rows, resolved_classes, cfg.infer_outputs.yolo.dir)
     return out
 
 
@@ -498,13 +701,7 @@ def write_results_sidecar(
                         {int(key): value for key, value in class_mapping.items()}
                     ),
                 ),
-                "checkpoint_hash": HashWithSource(
-                    value=checkpoint_hash(checkpoint),
-                    source={
-                        "version": CHECKPOINT_HASH_VERSION,
-                        "byte_hash": checkpoint_hash(checkpoint),
-                    },
-                ),
+                "checkpoint_hash": _model_artifact_hash_entry(checkpoint),
                 # Both recombination scopes. These vary by *row type*, not by row,
                 # and are constant for the run — so pairing each with its source
                 # here is what makes the value stamped on a merge row

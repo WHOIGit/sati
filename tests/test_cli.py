@@ -911,12 +911,25 @@ def test_checkpoint_contract_error_exits_cleanly_with_code_1_in_cli(tmp_path, mo
         raise CheckpointContractError("checkpoint lacks sati_inference_contract")
 
     monkeypatch.setattr(checkpoints_mod, "extract_inference_contract", _raise_missing_contract)
-    res = runner.invoke(
+    # export (and eval) remain strict and refuse missing contracts with exit code 1.
+    res_export = runner.invoke(
         app,
-        ["infer", "--checkpoint", str(bad_ckpt), "--input", str(img)],
+        ["export", "--checkpoint", str(bad_ckpt), f"output_root={tmp_path / 'out'}"],
     )
-    assert res.exit_code == 1
-    assert "sati_inference_contract" in res.output
+    assert res_export.exit_code == 1
+    assert "sati_inference_contract" in res_export.output
+
+    # infer still refuses a corrupted contract cleanly with exit code 1.
+    def _raise_corrupt_contract(_path):
+        raise CheckpointContractError("checkpoint model_config_hash failed verification")
+
+    monkeypatch.setattr(checkpoints_mod, "extract_inference_contract", _raise_corrupt_contract)
+    res_infer = runner.invoke(
+        app,
+        ["infer", "--model", str(bad_ckpt), "--input", str(img)],
+    )
+    assert res_infer.exit_code == 1
+    assert "model_config_hash" in res_infer.output
 
 
 def test_model_presets_yolo26s_and_yolo26m_compose(tmp_path):
@@ -1340,3 +1353,270 @@ def test_prepare_progress_bar_and_quiet_flag(tmp_path):
     assert r_short_q.exit_code == 0, r_short_q.output
     assert "Preparing frames" not in r_short_q.output
     assert "prepared " in r_short_q.output
+
+
+# --------------------------------------------------------------------------- #
+# Standalone inference ergonomics: -m/-i/-o, --export, --render-*, external models
+# --------------------------------------------------------------------------- #
+
+
+def test_infer_standalone_model_output_exports_and_localisations(tmp_path, monkeypatch):
+    run_dir, _, backend, _ = _create_prepared_and_trained_run(tmp_path, monkeypatch)
+    train_manifest = Manifest.load(run_dir)
+    best_ckpt = (run_dir / train_manifest.data["artifacts"]["best_checkpoint"]).resolve()
+
+    imgs = tmp_path / "slides"
+    imgs.mkdir()
+    cv2.imwrite(str(imgs / "slide01.png"), np.zeros((160, 220, 3), np.uint8))
+
+    out_dir = tmp_path / "standalone_out"
+    # Note: NO -c and NO slicing.nominal_slice_size override — checkpoint contract
+    # automatically supplies its trained slicing (128px, overlap=0.2) and classes!
+    res = runner.invoke(
+        app,
+        [
+            "infer",
+            "-m",
+            str(best_ckpt),
+            "-i",
+            str(imgs),
+            "-o",
+            str(out_dir),
+            "--export",
+            "coco,yolo",
+            "--render-localisations",
+            "0.2",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert (out_dir / "results" / "predictions.parquet").is_file()
+    assert (out_dir / "exports" / "coco" / "predictions.json").is_file()
+    assert (out_dir / "exports" / "yolo" / "data.yaml").is_file()
+    assert list((out_dir / "localisations" / "slide01").glob("*.png"))
+    assert not (out_dir / "artifacts").exists()
+
+    coco = json.loads((out_dir / "exports" / "coco" / "predictions.json").read_text())
+    assert coco["images"][0]["file_name"] == "slide01.png"
+
+    resolved = yaml.safe_load((out_dir / "config" / "resolved.yaml").read_text())
+    assert resolved["slicing"]["nominal_slice_size"] == 128
+    assert resolved["slicing"]["overlap_ratio"] == pytest.approx(0.1)
+    assert resolved["infer_outputs"]["coco"]["enabled"] is True
+    assert resolved["infer_outputs"]["yolo"]["enabled"] is True
+    assert resolved["infer_outputs"]["localisations"]["enabled"] is True
+    assert resolved["infer_outputs"]["artifacts"]["enabled"] is False
+    assert resolved["rendering"]["localisations"]["padding"] == 0.2
+
+    manifest = Manifest.load(out_dir)
+    assert manifest.state == "completed"
+    assert set(manifest.data["artifacts"]) >= {"results", "coco", "yolo", "localisations"}
+
+    # --render-localisations without numeric arg works alongside trailing overrides
+    out_dir2 = tmp_path / "standalone_out_nopad"
+    res2 = runner.invoke(
+        app,
+        [
+            "infer",
+            "-m",
+            str(best_ckpt),
+            "-i",
+            str(imgs),
+            "-o",
+            str(out_dir2),
+            "--render-localisations",
+            "slicing.overlap_ratio=0.3",
+        ],
+    )
+    assert res2.exit_code == 0, res2.output
+    resolved2 = yaml.safe_load((out_dir2 / "config" / "resolved.yaml").read_text())
+    assert resolved2["infer_outputs"]["localisations"]["enabled"] is True
+    assert resolved2["rendering"]["localisations"]["padding"] == 0
+    assert resolved2["slicing"]["overlap_ratio"] == pytest.approx(0.3)
+
+    # --render-preview enables artifacts leaf
+    rendered_calls: list[Path] = []
+    monkeypatch.setattr(
+        "sati.infer.render_frame",
+        lambda inference, pixels, *, cfg, class_names, artifacts_dir, pyramid=None: rendered_calls.append(
+            artifacts_dir
+        )
+        or [],
+    )
+    out_dir3 = tmp_path / "standalone_preview"
+    res3 = runner.invoke(
+        app,
+        [
+            "infer",
+            "-m",
+            str(best_ckpt),
+            "-i",
+            str(imgs),
+            "-o",
+            str(out_dir3),
+            "--render-preview",
+        ],
+    )
+    assert res3.exit_code == 0, res3.output
+    assert rendered_calls == [out_dir3 / "artifacts"]
+    assert "artifacts" in Manifest.load(out_dir3).data["artifacts"]
+
+
+def test_infer_external_ultralytics_model_with_lightweight_yaml(tmp_path, monkeypatch):
+    import torch
+
+    plain_pt = tmp_path / "plain_yolo.pt"
+    torch.save(
+        {"names": {0: "tooth", 1: "denticle"}, "train_args": {"imgsz": 128}},
+        plain_pt,
+    )
+    imgs = tmp_path / "imgs"
+    imgs.mkdir()
+    cv2.imwrite(str(imgs / "f1.png"), np.zeros((160, 200, 3), np.uint8))
+
+    # Lightweight YAML: no `defaults:`, no `experiment`, no `data`, no `training`
+    infer_yaml = tmp_path / "my_infer.yaml"
+    infer_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "slicing": {"overlap_ratio": 0.15},
+                "prediction": {"confidence_threshold": 0.1, "batch": 4},
+                "infer_outputs": {"coco": {"enabled": True}},
+            }
+        )
+    )
+    backend = _FakeCliBackend(tmp_path)
+    monkeypatch.setattr("sati.infer.UltralyticsBackend", lambda: backend)
+
+    out_dir = tmp_path / "ext_out"
+    res = runner.invoke(
+        app,
+        [
+            "infer",
+            "-m",
+            str(plain_pt),
+            "-i",
+            str(imgs),
+            "-o",
+            str(out_dir),
+            "-c",
+            str(infer_yaml),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert "external Ultralytics mode" in res.output
+    assert (out_dir / "results" / "predictions.parquet").is_file()
+    coco = json.loads((out_dir / "exports" / "coco" / "predictions.json").read_text())
+    assert coco["categories"] == [{"id": 0, "name": "tooth"}, {"id": 1, "name": "denticle"}]
+    assert coco["images"][0]["file_name"] == "f1.png"
+
+    resolved = yaml.safe_load((out_dir / "config" / "resolved.yaml").read_text())
+    assert resolved["slicing"]["nominal_slice_size"] == 128
+    assert resolved["slicing"]["overlap_ratio"] == pytest.approx(0.15)
+    assert resolved["prediction"]["confidence_threshold"] == pytest.approx(0.1)
+    assert resolved["prediction"]["batch"] == 4
+
+
+def test_infer_from_exported_model_directory_sidecar(tmp_path, monkeypatch):
+    run_dir, _, backend, contracts = _create_prepared_and_trained_run(tmp_path, monkeypatch)
+    train_manifest = Manifest.load(run_dir)
+    best_ckpt = (run_dir / train_manifest.data["artifacts"]["best_checkpoint"]).resolve()
+
+    # Export to an onnx artifact + inference_config.yaml sidecar
+    export_root = tmp_path / "exported"
+    r_exp = runner.invoke(
+        app,
+        [
+            "export",
+            "--checkpoint",
+            str(best_ckpt),
+            "--format",
+            "onnx",
+            "slicing.nominal_slice_size=128",
+            f"output_root={export_root}",
+            "export_outputs.dir=onnx_pkg",
+            "export_outputs.dir_template=null",
+        ],
+    )
+    assert r_exp.exit_code == 0, r_exp.output
+    export_dir = export_root / "onnx_pkg"
+    assert (export_dir / "models" / "inference_config.yaml").is_file()
+
+    imgs = tmp_path / "imgs"
+    imgs.mkdir()
+    cv2.imwrite(str(imgs / "x.png"), np.zeros((160, 200, 3), np.uint8))
+
+    out_dir = tmp_path / "from_export_out"
+    r_inf = runner.invoke(
+        app,
+        ["infer", "-m", str(export_dir), "-i", str(imgs), "-o", str(out_dir), "--export", "coco"],
+    )
+    assert r_inf.exit_code == 0, r_inf.output
+    assert backend.loaded[-1].suffix == ".onnx"
+    assert (out_dir / "exports" / "coco" / "predictions.json").is_file()
+    resolved = yaml.safe_load((out_dir / "config" / "resolved.yaml").read_text())
+    assert resolved["slicing"]["nominal_slice_size"] == 128
+
+
+def test_infer_shorthand_conflicts_and_output_safety(tmp_path, monkeypatch):
+    run_dir, _, _, _ = _create_prepared_and_trained_run(tmp_path, monkeypatch)
+    train_manifest = Manifest.load(run_dir)
+    best_ckpt = (run_dir / train_manifest.data["artifacts"]["best_checkpoint"]).resolve()
+    imgs = tmp_path / "imgs"
+    imgs.mkdir()
+    cv2.imwrite(str(imgs / "x.png"), np.zeros((64, 64, 3), np.uint8))
+
+    # Unknown export format
+    r1 = runner.invoke(
+        app, ["infer", "-m", str(best_ckpt), "-i", str(imgs), "--export", "voc"]
+    )
+    assert r1.exit_code == 1 and "unknown --export format" in r1.output
+
+    # Contradictory --export vs YAML override
+    r2 = runner.invoke(
+        app,
+        [
+            "infer",
+            "-m",
+            str(best_ckpt),
+            "-i",
+            str(imgs),
+            "--export",
+            "coco",
+            "infer_outputs.coco.enabled=false",
+        ],
+    )
+    assert r2.exit_code == 1 and "contradictory" in r2.output
+
+    # Contradictory --render-preview
+    r3 = runner.invoke(
+        app,
+        [
+            "infer",
+            "-m",
+            str(best_ckpt),
+            "-i",
+            str(imgs),
+            "--render-preview",
+            "infer_outputs.artifacts.enabled=false",
+        ],
+    )
+    assert r3.exit_code == 1 and "contradictory" in r3.output
+
+    # Negative --render-localisations padding
+    r4 = runner.invoke(
+        app,
+        ["infer", "-m", str(best_ckpt), "-i", str(imgs), "--render-localisations=-1"],
+    )
+    assert r4.exit_code == 1 and "padding" in r4.output
+
+    # --output refused in augmenting mode
+    r5 = runner.invoke(
+        app, ["infer", str(run_dir), "-i", str(imgs), "-o", str(tmp_path / "bad_out")]
+    )
+    assert r5.exit_code == 1 and "--output" in r5.output
+
+    # --output targeting --input refused
+    r6 = runner.invoke(
+        app, ["infer", "-m", str(best_ckpt), "-i", str(imgs), "-o", str(imgs)]
+    )
+    assert r6.exit_code == 1 and "--input" in r6.output

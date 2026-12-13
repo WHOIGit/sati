@@ -47,7 +47,10 @@ infer_outputs:
   dir_template: "{experiment.name}/{:timestamp}_{runtime.run_id}_infer"
   results: {enabled: true, dir: results}
   figures: {enabled: false, dir: figures}
-  artifacts: {enabled: true, dir: artifacts}
+  artifacts: {enabled: false, dir: artifacts}
+  localisations: {enabled: false, dir: localisations}
+  coco: {enabled: false, dir: exports/coco}
+  yolo: {enabled: false, dir: exports/yolo}
 
 export_outputs:
   dir: null

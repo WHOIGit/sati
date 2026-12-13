@@ -7,24 +7,28 @@ Current checkpoint-backed inference, evaluation, and model export.
 ## Requirements
 
 ### Requirement: Explicit consumed artifact options
-`sati eval [RUN_DIR]`, `sati infer [RUN_DIR] --input <path>`, and
+`sati eval [RUN_DIR]`, `sati infer [RUN_DIR] -i/--input <path>`, and
 `sati export [RUN_DIR] [--format onnx]` SHALL support augmenting an existing
-run via optional positional `[RUN_DIR]` (aliasing `--resolved`, defaulting
-checkpoint to `run.artifact("best_checkpoint")` unless `--checkpoint` overrides)
-or standalone execution via explicit `--checkpoint <path>` (+ optional `-c`).
-Passing an authored YAML or non-run directory positionally SHALL refuse with a
-clear hint.
+run via `[RUN_DIR]`/`--resolved` (defaulting to `best_checkpoint`) or standalone
+execution via `--checkpoint <path>` (`-m/--model` + optional `-o/--output` on
+`infer`). Passing an authored YAML or non-run directory positionally SHALL
+refuse with a clear hint.
 
 #### Scenario: Ad-hoc inference
-- **WHEN** `sati infer --checkpoint best.pt --input images` or
-  `sati infer <run_dir> --input images` runs
+- **WHEN** `sati infer -m best.pt -i images -o out` or
+  `sati infer <run_dir> -i images` runs
 - **THEN** command provenance records the inputs while experiment policy is
   unchanged
+
+#### Scenario: Standalone inference with direct output directory
+- **WHEN** `sati infer -m best.pt -i images -o out` runs without a project config
+- **THEN** outputs land directly in `out/` with safety checks preventing unsafe
+  targets or overwriting `--input`
 
 #### Scenario: Guardrail on authored YAML passed positionally
 - **WHEN** an authored YAML path is passed positionally to `sati eval`,
   `sati infer`, or `sati export`
-- **THEN** the command refuses and hints `-c <path> --checkpoint <ckpt>`
+- **THEN** the command refuses and hints `-c <path>` with the model/checkpoint flag
 
 ### Requirement: Config-sourced model input
 Model initialization SHALL remain config, but a completed model consumed by
@@ -36,16 +40,30 @@ infer/eval/export SHALL come only from `--checkpoint`; eval SHALL use
 - **THEN** eval consumes the explicit completed artifact
 
 ### Requirement: Checkpoint contract reconstruction
-Infer, eval, and export SHALL reconstruct model, class, target, and
-model-coupled preprocessing (emitted slice size and slice image format) from
-`sati_inference_contract`, failing before a forward pass when absent or invalid.
-Remaining slice geometry SHALL come from the resolved configuration. Contract
-`preprocessing_hash` verification SHALL hash preprocessing rebuilt from the
-contract itself rather than from values the command just assigned.
+Eval and export SHALL require a valid `sati_inference_contract` and fail before
+a forward pass when absent or invalid. Standalone `sati infer` SHALL inherit
+model, class, slicing, and recombination baselines from a SATI checkpoint or
+export `inference_config.yaml` sidecar (enforcing model-coupled slicing fields),
+and SHALL accept external Ultralytics models lacking a SATI contract with an
+audible warning using default inference settings (plus optional lightweight
+inference YAML).
 
-#### Scenario: Legacy checkpoint
-- **WHEN** a checkpoint lacks the contract
-- **THEN** the command requests a new canonical SATI checkpoint
+#### Scenario: Legacy checkpoint on eval or export
+- **WHEN** `eval` or `export` receives a checkpoint lacking `sati_inference_contract`
+- **THEN** the command refuses and requests a canonical SATI checkpoint
+
+#### Scenario: External Ultralytics model on infer
+- **WHEN** `sati infer -m plain_yolo.pt -i images -o out` runs on a model lacking
+  a SATI contract
+- **THEN** the command warns that it is running in external Ultralytics mode,
+  uses model metadata when available alongside default inference settings, and
+  completes normally
+
+#### Scenario: Exported model directory on infer
+- **WHEN** `sati infer -m <export_dir> -i images -o out` receives a SATI export
+  directory containing `inference_config.yaml`
+- **THEN** it loads the sibling artifact and reconstructs the contract without
+  requiring a training run directory
 
 #### Scenario: Inconsistent contract
 - **WHEN** a contract's stored `preprocessing_hash` disagrees with its own stored
@@ -88,19 +106,30 @@ write full-resolution detections.
 - **THEN** tall results omit raw slice rows and retain merged/frame rows
 
 ### Requirement: Inference output envelope
-Standalone `sati infer` SHALL produce into `infer_outputs.dir` with
-`manifest.json`, `config/`, `results/predictions.parquet`, `_metadata.json`,
-and optional `artifacts/` overlays (default enabled for infer, disabled for
-eval). Augmenting `sati infer [RUN_DIR]` SHALL write into `<run_dir>/infer/<name>/`
-(default `infer`) with `--clobber` scoped strictly to that leaf.
+Standalone `sati infer` SHALL produce into `infer_outputs.dir` (or `-o/--output`)
+with `manifest.json`, `config/`, `results/predictions.parquet`, `_metadata.json`,
+and opt-in leaves (all disabled by default): `artifacts/` (`--render-preview`),
+`localisations/` (`--render-localisations [PADDING]`), `exports/coco/`
+(`--export coco`), and `exports/yolo/` (`--export yolo`). Augmenting
+`sati infer [RUN_DIR]` SHALL write into `<run_dir>/infer/<name>/` with
+leaf-scoped `--clobber`.
 
 #### Scenario: Inference completes
 - **WHEN** ad-hoc inference succeeds
-- **THEN** it writes `results/predictions.parquet` and registers artifacts in
-  `manifest.json` rather than using the validation-table filename
+- **THEN** it writes `results/predictions.parquet` and registers enabled
+  artifacts in `manifest.json` rather than using the validation-table filename
+
+#### Scenario: COCO and YOLO prediction exports
+- **WHEN** `sati infer` enables `infer_outputs.coco` and/or `infer_outputs.yolo`
+  (via YAML, override, or `--export coco,yolo`)
+- **THEN** full-shape COCO JSON (`predictions.json`, bare image filenames, scores
+  included) and/or a YOLO tree (6-column labels with confidence, symlinked images,
+  `data.yaml`) are written from `frame_metadata` + `final_merge` without changing
+  any hash
 
 #### Scenario: Uncombined overlays without slice caching
-- **WHEN** slice-prediction caching is false and rendering is enabled
+- **WHEN** slice-prediction caching is false and `--render-preview` or
+  `infer_outputs.artifacts.enabled=true` is set
 - **THEN** the uncombined per-level overlays are still written from in-memory
   predictions
 
@@ -217,8 +246,20 @@ policy fields and SHALL never refuse a run.
 - **THEN** the run proceeds and writes results
 
 ### Requirement: Per-slice prediction policy
-SATI SHALL pass prediction.iou and prediction.agnostic_nms to the per-slice prediction backend. It SHALL source the confidence cutoff from prediction.confidence_threshold for backend prediction, direct slice-prediction inputs to recombination and raw prediction overlays. Fusion switches SHALL operate after this cutoff and SHALL NOT modify backend training or validation parameters.
+SATI SHALL pass `prediction.iou`, `prediction.agnostic_nms`, and optional
+`prediction.device` to the per-slice prediction backend, and use
+`prediction.batch` (falling back to `training.batch`) for slice batching; all
+four SHALL be unhashed `DIRECTIVE` fields. It SHALL source the hashed confidence
+cutoff from `prediction.confidence_threshold` for backend prediction, direct
+slice-prediction inputs to recombination, and raw overlays.
 
 #### Scenario: Bypassing fusion keeps detector policy
 - **WHEN** both merge stages are disabled
-- **THEN** the backend receives the same prediction arguments, and a supplied slice prediction below the cutoff is excluded while one at the cutoff is eligible.
+- **THEN** the backend receives the same prediction arguments, and a supplied
+  slice prediction below the cutoff is excluded while one at the cutoff is
+  eligible
+
+#### Scenario: Inference batch and device directives
+- **WHEN** `prediction.batch` or `prediction.device` is changed
+- **THEN** the backend uses the configured slice batch size and device while
+  every compatibility and behavioral hash remains unchanged
